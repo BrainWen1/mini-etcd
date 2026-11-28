@@ -60,3 +60,6 @@ func (nopApplier) GetMembers() (map[uint64]config.Member, error) {
 
 // GetExpiredLeases 假装状态机里没有过期的 LeaseID。
 func (nopApplier) GetExpiredLeases() ([]int64, error) { return nil, nil }
+
+// ForceSync 假装刷盘成功。
+func (nopApplier) ForceSync() error { return nil }

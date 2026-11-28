@@ -91,6 +91,13 @@ func (rn *RaftNode) Run(stopc <-chan struct{}, tickerInterval time.Duration) { /
 				if err := rn.applier.ApplySnapshot(rd.Snapshot); err != nil {
 					log.Fatalf("apply snapshot to state machine failed: %v", err)
 				}
+				// 与本地生成快照的分支保持一致：截断 WAL 之前必须让状态机落盘。
+				// bbolt 开启了 NoSync，ApplySnapshot 的写入可能还停在内核页缓存里；
+				// 虽然这份数据还能从刚写好的 .snap 文件恢复，但让“WAL 被删 ⇒ 状态机
+				// 已落盘”这个不变式在两条路径上都成立，重启逻辑才不需要特例。
+				if err := rn.applier.ForceSync(); err != nil {
+					log.Fatalf("force sync backend before truncating WAL: %v", err)
+				}
 				// 快照里只有节点 ID（ConfState），成员地址在状态机的成员表里。
 				// 必须在 ApplySnapshot 之后立刻同步：落后节点可能错过了新成员的
 				// ConfChange 日志（已被 Leader 压缩），只能靠这一步补齐 Transport
@@ -262,7 +269,15 @@ func (rn *RaftNode) Run(stopc <-chan struct{}, tickerInterval time.Duration) { /
 								log.Printf(">>> 快照落盘成功, index: %d", lastAppliedIndex)
 								rn.lastSnapshotIndex = lastAppliedIndex
 
-								// d. 通知 MemoryStorage 清理旧的日志，防止内存泄漏
+								// d. 强制同步状态机到磁盘，确保快照数据落盘后再清理 WAL。
+								// backend 开启了 bbolt 的 NoSync，提交只把脏页写进文件、不做 fsync；
+								// 这里不刷盘就删 WAL，掉电后状态机可能退回到快照之前，而已删除的
+								// WAL 无法重放，写入就永久丢失了。必须用无条件的 ForceSync。
+								if err := rn.applier.ForceSync(); err != nil {
+									log.Fatalf("Failed to force sync backend before truncating WAL: %v", err)
+								}
+
+								// e. 通知 MemoryStorage 清理旧的日志，防止内存泄漏
 								compactIndex := uint64(1) // 默认从 1 开始压缩，防止下溢
 								if lastAppliedIndex > compactRetainCount {
 									compactIndex = lastAppliedIndex - compactRetainCount
@@ -273,7 +288,7 @@ func (rn *RaftNode) Run(stopc <-chan struct{}, tickerInterval time.Duration) { /
 									log.Printf("failed to compact logs: %v", err)
 								}
 
-								// e. 通知 WAL 清理旧的日志文件，防止磁盘占满
+								// f. 通知 WAL 清理旧的日志文件，防止磁盘占满
 								// 这里的 rn.lastSnapshotIndex 就是刚落盘的快照索引：所有最大索引
 								// 小于它的分段都已被状态机的快照吸收。活跃分段和最新 HardState 所在分段始终保留。
 								rn.truncateWALAfterSnapshot(rn.lastSnapshotIndex)

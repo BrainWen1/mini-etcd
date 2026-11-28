@@ -289,3 +289,8 @@ func (a *Applier) Get(key string) (string, bool) {
 func (a *Applier) GetExpiredLeases() ([]int64, error) {
 	return a.mvccStorage.GetExpiredLeases()
 }
+
+// ForceSync 强制同步状态机到磁盘，确保快照数据落盘后再清理 WAL。
+func (a *Applier) ForceSync() error {
+	return a.mvccStorage.ForceSync()
+}

@@ -383,3 +383,33 @@ func TestApplyKeepAliveUnknownLeaseDoesNotFail(t *testing.T) {
 		t.Fatalf("Get(k) = %q, want v（keepalive 失败不应阻断后续日志）", got)
 	}
 }
+
+// TestApplierForceSyncAlwaysFlushes 验证 Applier.ForceSync 透传到无条件刷盘。
+//
+// Raft 循环在快照落盘后、截断 WAL 前调用它；只要它被跳过，掉电就可能同时
+// 丢掉状态机和 WAL 两份数据，所以这里断言空刷也会真正执行。
+func TestApplierForceSyncAlwaysFlushes(t *testing.T) {
+	be, err := backend.NewBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("failed to open backend: %v", err)
+	}
+	m := mvcc.NewMVCC(be)
+	t.Cleanup(func() {
+		_ = m.Close()
+		_ = be.Close()
+	})
+	a := NewApplier(m)
+
+	if err := a.ForceSync(); err != nil {
+		t.Fatalf("ForceSync: %v", err)
+	}
+	if got := be.SyncCount(); got != 1 {
+		t.Fatalf("ForceSync 没有真正刷盘，SyncCount = %d，期望 1", got)
+	}
+	if err := a.ForceSync(); err != nil {
+		t.Fatalf("ForceSync: %v", err)
+	}
+	if got := be.SyncCount(); got != 2 {
+		t.Fatalf("空刷时 ForceSync 提前返回，SyncCount = %d，期望 2", got)
+	}
+}

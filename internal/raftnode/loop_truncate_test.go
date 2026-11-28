@@ -14,7 +14,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,11 +65,24 @@ func (n *scriptedNode) waitAdvanced(t *testing.T) {
 	}
 }
 
-// loopTestApplier 是一个记录 consistentIndex / 快照调用的最小 Applier。
+// loopTestApplier 是一个记录 consistentIndex / 快照 / 刷盘调用的最小 Applier。
 type loopTestApplier struct {
 	nopApplier
 	consistent       uint64
 	appliedSnapshots []uint64
+
+	forceSyncs atomic.Int64
+	// onForceSync 在每次 ForceSync 时同步调用，测试用它观察“刷盘时 WAL 是否还没被截断”
+	onForceSync func()
+}
+
+// ForceSync 记录刷盘次数，并触发测试注入的观察回调。
+func (a *loopTestApplier) ForceSync() error {
+	a.forceSyncs.Add(1)
+	if a.onForceSync != nil {
+		a.onForceSync()
+	}
+	return nil
 }
 
 func (a *loopTestApplier) Apply(entries []raftpb.Entry) error {
@@ -176,6 +191,24 @@ func assertDeletedPrefix(t *testing.T, before, after []string) {
 	}
 }
 
+// assertForceSyncBeforeTruncate 断言“状态机刷盘”发生在“删除 WAL 分段”之前。
+//
+// 这是 NoSync 模式下的核心不变式：一旦 WAL 被删，状态机就是唯一的副本。
+// 如果先截断再刷盘，中间掉电就会同时丢掉两边。
+func assertForceSyncBeforeTruncate(t *testing.T, before, atForceSync, after []string) {
+	t.Helper()
+	if len(atForceSync) == 0 {
+		t.Fatalf("ForceSync 没有被调用")
+	}
+	if !slices.Contains(atForceSync, before[0]) {
+		t.Fatalf("ForceSync 时最早的 WAL 分段 %q 已经不存在（atForceSync=%v, before=%v）：刷盘发生在截断之后",
+			before[0], atForceSync, before)
+	}
+	if slices.Contains(after, before[0]) {
+		t.Fatalf("截断后最早的 WAL 分段 %q 仍然存在", before[0])
+	}
+}
+
 // prefilledWAL 打开一个小分段的 WAL，并预先写入 1..total 条日志。
 func prefilledWAL(t *testing.T, walDir, snapDir string, total uint64) *storage.WAL {
 	t.Helper()
@@ -206,6 +239,8 @@ func TestRunTruncatesWALAfterLocalSnapshot(t *testing.T) {
 	}
 
 	applier := &loopTestApplier{}
+	var filesAtForceSync []string
+	applier.onForceSync = func() { filesAtForceSync = loopWALFiles(t, walDir) }
 	rn, sn := newLoopTestNode(t, w, applier)
 
 	stop := make(chan struct{})
@@ -222,8 +257,14 @@ func TestRunTruncatesWALAfterLocalSnapshot(t *testing.T) {
 	}
 	sn.waitAdvanced(t)
 
+	// NoSync 模式下，状态机不刷盘就删 WAL，掉电后无法重放 —— 快照路径必须刷一次。
+	if got := applier.forceSyncs.Load(); got != 1 {
+		t.Fatalf("ForceSync 调用次数 = %d，期望 1", got)
+	}
+
 	after := loopWALFiles(t, walDir)
 	assertDeletedPrefix(t, before, after)
+	assertForceSyncBeforeTruncate(t, before, filesAtForceSync, after)
 
 	close(stop)
 	<-done
@@ -275,6 +316,8 @@ func TestRunTruncatesWALAfterReceivedSnapshot(t *testing.T) {
 	}
 
 	applier := &loopTestApplier{}
+	var filesAtForceSync []string
+	applier.onForceSync = func() { filesAtForceSync = loopWALFiles(t, walDir) }
 	rn, sn := newLoopTestNode(t, w, applier)
 
 	stop := make(chan struct{})
@@ -298,8 +341,13 @@ func TestRunTruncatesWALAfterReceivedSnapshot(t *testing.T) {
 	}
 	sn.waitAdvanced(t)
 
+	if got := applier.forceSyncs.Load(); got != 1 {
+		t.Fatalf("ForceSync 调用次数 = %d，期望 1", got)
+	}
+
 	after := loopWALFiles(t, walDir)
 	assertDeletedPrefix(t, before, after)
+	assertForceSyncBeforeTruncate(t, before, filesAtForceSync, after)
 
 	if len(applier.appliedSnapshots) != 1 || applier.appliedSnapshots[0] != snapshotAt {
 		t.Fatalf("状态机收到的快照 = %v，期望 [%d]", applier.appliedSnapshots, snapshotAt)

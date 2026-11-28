@@ -761,11 +761,6 @@ func rebuildLeaseKeyRev(tx backend.WriteTx) error {
 	return nil
 }
 
-// Delete 插入 TombstoneValue 标记 key 已被删除
-func (m *MVCC) Delete(key string, appliedIndex uint64) error {
-	return m.Put(key, string(TombstoneValue), appliedIndex)
-}
-
 type KVPair struct {
 	Key   string
 	Value string
@@ -1292,4 +1287,13 @@ func (m *MVCC) GetExpiredLeases() ([]int64, error) {
 		return nil
 	})
 	return expiredLeases, err
+}
+
+// ForceSync 强制把 bbolt 已提交的页刷到磁盘，保证数据落盘。
+//
+// 必须走 Backend.ForceSync 而不是 Backend.Sync：后者在没有统计到脏数据时会直接
+// 返回，而 ApplySnapshot 的 ClearBucket 等路径并不计入脏数据量，此时状态机
+// 可能仍有未刷盘的写入，截断 WAL 前必须无条件刷一次。
+func (m *MVCC) ForceSync() error {
+	return m.be.ForceSync()
 }

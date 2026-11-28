@@ -54,6 +54,7 @@ type Applier interface {
 	GetMembers() (map[uint64]config.Member, error)
 
 	GetExpiredLeases() ([]int64, error) // 扫描状态机里过期的 LeaseID
+	ForceSync() error                   // 强制同步状态机到磁盘，确保快照数据落盘后再清理 WAL
 }
 
 // MembershipChangeHandler 在一条配置变更日志被本地应用后回调。

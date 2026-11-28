@@ -575,3 +575,54 @@ func TestLeaseExpiryDerivedFromLeaseStart(t *testing.T) {
 		t.Fatalf("GetExpiredLeases() = %v, want empty", expired)
 	}
 }
+
+// TestForceSyncAlwaysFlushes 验证 MVCC.ForceSync 是无条件的。
+//
+// 快照落盘后截断 WAL 之前必须保证状态机已经刷盘。bbolt 开启了 NoSync，而
+// dirtyBytes 只是启发式计数（ApplySnapshot 里的 ClearBucket 就不记账），
+// 因此 ForceSync 不能在“没有统计到脏数据”时提前返回——否则截断 WAL 后掉电，
+// 状态机和 WAL 两份副本会同时丢失。
+func TestForceSyncAlwaysFlushes(t *testing.T) {
+	be, err := backend.NewBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewBackend: %v", err)
+	}
+	m := NewMVCC(be)
+	t.Cleanup(func() {
+		_ = m.Close() // 先停掉 gcLoop，再关闭 backend
+		_ = be.Close()
+	})
+
+	if err := m.Put("k", "v", 1); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	data, err := m.GetSnapshot()
+	if err != nil {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+	// 快照恢复路径混合了 ClearBucket（不记账）与逐 key Put，正是计数不可靠的场景。
+	if err := m.ApplySnapshot(data); err != nil {
+		t.Fatalf("ApplySnapshot: %v", err)
+	}
+
+	before := be.SyncCount()
+	if err := m.ForceSync(); err != nil {
+		t.Fatalf("ForceSync: %v", err)
+	}
+	if got := be.SyncCount(); got != before+1 {
+		t.Fatalf("ForceSync 没有真正刷盘，SyncCount = %d，期望 %d", got, before+1)
+	}
+
+	// 没有新写入时再刷一次，依然必须是真正的 fdatasync。
+	if err := m.ForceSync(); err != nil {
+		t.Fatalf("ForceSync: %v", err)
+	}
+	if got := be.SyncCount(); got != before+2 {
+		t.Fatalf("空刷时 ForceSync 提前返回，SyncCount = %d，期望 %d", got, before+2)
+	}
+
+	// 恢复后的数据必须可读（确认 ApplySnapshot 本身没有被改坏）。
+	if got, err := m.Get("k"); err != nil || got != "v" {
+		t.Fatalf("Get(k) = %q, %v，期望 v", got, err)
+	}
+}
