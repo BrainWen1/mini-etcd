@@ -14,7 +14,6 @@ import (
 	"mini-etcd/internal/storage"
 	"mini-etcd/internal/transport"
 	"mini-etcd/internal/types"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -62,10 +61,9 @@ type Server struct {
 	stopc    chan struct{}
 	stopOnce sync.Once
 
-	// key -> []chan string，按 key 注册的监听器列表。每条变更日志应用后会通知所有监听器。
-	watchMu             sync.RWMutex                 // 保护 watchChannels 的并发访问
-	exactWatchChannels  map[string][]chan mvcc.Event // 精确匹配的 key 监听器
-	prefixWatchChannels map[string][]chan mvcc.Event // 前缀匹配的 key 监听器
+	watchMu            sync.RWMutex                 // 保护 exactWatchChannels 的并发访问
+	exactWatchChannels map[string][]chan mvcc.Event // 精确匹配的 key 监听器
+	prefixTrie         *trieNode                    // 前缀匹配的 key 监听器，使用前缀树存储
 }
 
 // NewServer 创建一个新的 Server 实例
@@ -91,18 +89,18 @@ func NewServer(cfg config.Config, storage *storage.WAL, trans *transport.TCPTran
 	}
 
 	s := &Server{
-		Cfg:                 cfg,
-		Rn:                  rn,
-		trans:               trans,
-		storage:             storage,
-		Applier:             applier,
-		mvcc:                kvstore,
-		snowflakeNode:       snowflakeNode,
-		grpcPeers:           grpcPeers,
-		members:             members,
-		stopc:               make(chan struct{}),
-		exactWatchChannels:  make(map[string][]chan mvcc.Event),
-		prefixWatchChannels: make(map[string][]chan mvcc.Event),
+		Cfg:                cfg,
+		Rn:                 rn,
+		trans:              trans,
+		storage:            storage,
+		Applier:            applier,
+		mvcc:               kvstore,
+		snowflakeNode:      snowflakeNode,
+		grpcPeers:          grpcPeers,
+		members:            members,
+		stopc:              make(chan struct{}),
+		exactWatchChannels: make(map[string][]chan mvcc.Event),
+		prefixTrie:         newTrieNode(),
 	}
 
 	// 每条配置变更日志被应用后，所有节点都会同步更新成员表并落盘。
@@ -454,8 +452,8 @@ func (s *Server) Watch(key string, isPrefix bool) chan mvcc.Event {
 	defer s.watchMu.Unlock()
 
 	if isPrefix {
-		// 如果是前缀匹配，存储在 prefixWatchChannels 中
-		s.prefixWatchChannels[key] = append(s.prefixWatchChannels[key], ch)
+		// 如果是前缀匹配，插入前缀树
+		s.prefixTrie.Insert(key, ch)
 	} else {
 		// 如果是精确匹配，存储在 exactWatchChannels 中
 		s.exactWatchChannels[key] = append(s.exactWatchChannels[key], ch)
@@ -472,48 +470,47 @@ func (s *Server) Unwatch(key string, ch chan mvcc.Event, isPrefix bool) {
 	defer s.watchMu.Unlock()
 
 	// 根据 isPrefix 决定从哪个 map 中注销 channel
-	targetMap := s.exactWatchChannels
 	if isPrefix {
-		targetMap = s.prefixWatchChannels
-	}
-
-	chans, ok := targetMap[key]
-	if !ok {
-		return // 没有注册过这个 key，直接返回
-	}
-	for i, c := range chans {
-		if c == ch {
-			// 找到要注销的 channel，移除它
-			targetMap[key] = append(chans[:i], chans[i+1:]...)
+		if s.prefixTrie.Remove(key, ch) {
 			close(ch) // 关闭 channel，通知客户端停止接收事件
-			break
 		}
-	}
+	} else {
+		chans, ok := s.exactWatchChannels[key]
+		if !ok {
+			return // 没有注册过这个 key，直接返回
+		}
+		for i, c := range chans {
+			if c == ch {
+				// 找到要注销的 channel，移除它
+				s.exactWatchChannels[key] = append(chans[:i], chans[i+1:]...)
+				close(ch) // 关闭 channel，通知客户端停止接收事件
+				break
+			}
+		}
 
-	if len(targetMap[key]) == 0 {
-		// 如果没有剩余的 channel，删除这个 key 的 []chan
-		delete(targetMap, key)
+		if len(s.exactWatchChannels[key]) == 0 {
+			// 如果没有剩余的 channel，删除这个 key 的 []chan
+			delete(s.exactWatchChannels, key)
+		}
 	}
 }
 
 // NotifyWatcher 通知所有匹配的 Watch 监听器（由 apply 层通过 WatchNotifier 接口调用）
 func (s *Server) NotifyWatcher(key string, event mvcc.Event) {
-	s.watchMu.Lock()
-	defer s.watchMu.Unlock()
+	// 加读锁，允许并发通知多个监听器，但禁止在通知过程中修改监听器列表
+	s.watchMu.RLock()
+	defer s.watchMu.RUnlock()
 
 	// 1. 精确匹配
 	if chans, ok := s.exactWatchChannels[key]; ok {
 		s.broadcast(chans, event)
 	}
 
-	// 2. 前缀匹配：遍历所有的 prefix 规则，判断 key 是否以它开头
-	// 只适应前缀订阅不多的情况。如果前缀订阅非常多，这里会成为性能瓶颈
-	// 可以考虑用 Trie 树或前缀哈希表来优化匹配效率。
-	for prefix, chans := range s.prefixWatchChannels {
-		if strings.HasPrefix(key, prefix) {
-			s.broadcast(chans, event)
-		}
-	}
+	// 2. 前缀匹配：沿前缀树逐字节下钻 key，命中所有是 key 前缀的已注册节点。
+	// 复杂度为 O(len(key))，与注册的前缀数量无关。
+	s.prefixTrie.Match(key, func(chans []chan mvcc.Event) {
+		s.broadcast(chans, event)
+	})
 }
 
 // broadcast 向所有监听器发送事件，如果 channel 满了就丢弃事件，避免阻塞
