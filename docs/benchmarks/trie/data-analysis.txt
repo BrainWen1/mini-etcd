@@ -1,0 +1,41 @@
+goos: linux
+goarch: amd64
+pkg: mini-etcd/internal/server
+cpu: AMD Ryzen 7 7840H with Radeon 780M Graphics
+                                  │ ./docs/benchmarks/trie/raw-data.txt │
+                                  │                  sec/op                  │
+PrefixMatch/map/prefixes=10-4                                    112.5n ± 5%
+PrefixMatch/trie/prefixes=10-4                                   172.6n ± 1%
+PrefixMatch/map/prefixes=100-4                                   699.0n ± 1%
+PrefixMatch/trie/prefixes=100-4                                  212.7n ± 2%
+PrefixMatch/map/prefixes=1000-4                                  8.070µ ± 1%
+PrefixMatch/trie/prefixes=1000-4                                 214.6n ± 1%
+PrefixMatch/map/prefixes=10000-4                                 88.75µ ± 1%
+PrefixMatch/trie/prefixes=10000-4                                214.8n ± 1%
+geomean                                                          745.3n
+
+                                  │ ./docs/benchmarks/trie/raw-data.txt │
+                                  │                   B/op                   │
+PrefixMatch/map/prefixes=10-4                                   0.000 ± 0%
+PrefixMatch/trie/prefixes=10-4                                  0.000 ± 0%
+PrefixMatch/map/prefixes=100-4                                  0.000 ± 0%
+PrefixMatch/trie/prefixes=100-4                                 0.000 ± 0%
+PrefixMatch/map/prefixes=1000-4                                 0.000 ± 0%
+PrefixMatch/trie/prefixes=1000-4                                0.000 ± 0%
+PrefixMatch/map/prefixes=10000-4                                0.000 ± 0%
+PrefixMatch/trie/prefixes=10000-4                               0.000 ± 0%
+geomean                                                                    ¹
+¹ summaries must be >0 to compute geomean
+
+                                  │ ./docs/benchmarks/trie/raw-data.txt │
+                                  │                allocs/op                 │
+PrefixMatch/map/prefixes=10-4                                   0.000 ± 0%
+PrefixMatch/trie/prefixes=10-4                                  0.000 ± 0%
+PrefixMatch/map/prefixes=100-4                                  0.000 ± 0%
+PrefixMatch/trie/prefixes=100-4                                 0.000 ± 0%
+PrefixMatch/map/prefixes=1000-4                                 0.000 ± 0%
+PrefixMatch/trie/prefixes=1000-4                                0.000 ± 0%
+PrefixMatch/map/prefixes=10000-4                                0.000 ± 0%
+PrefixMatch/trie/prefixes=10000-4                               0.000 ± 0%
+geomean                                                                    ¹
+¹ summaries must be >0 to compute geomean
