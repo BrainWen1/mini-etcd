@@ -6,7 +6,7 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
-  workflow_dispatch:
+  workflow_dispatch: # 手动触发
 
 # 同一分支/PR 只保留最新一次运行：新的 push 取消上一次未完成的 CI，
 # 既节省 runner 时间，也避免旧提交的镜像最后才推上去把 :latest 覆盖掉
@@ -33,20 +33,44 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
+    # 声明 job 输出变量，供后续 job 使用
+    outputs:
+      code_changed: ${{ steps.filter.outputs.code }}
+
     steps:
     # 1. 拉取代码
     - name: Checkout code
       uses: actions/checkout@v4
 
-    # 2. 安装并配置 Go 环境
+    # 2. 检查代码变动：只在 Go 代码、proto 文件、Makefile 等关键文件有改动时才继续执行后续步骤
+    - name: Check for code changes
+      uses: dorny/paths-filter@v3
+      id: filter
+      with:
+        filters: |
+          code:
+            - '**/*.go'
+            - 'go.mod'
+            - 'go.sum'
+            - 'api/**'
+            - 'Dockerfile'
+            - 'Makefile'
+            - 'docker-compose*.yml'
+            - 'prometheus/**'
+            - 'test.sh'
+            - 'test_lock.sh'
+
+    # 3. 安装并配置 Go 环境
     - name: Setup Go
+      if: steps.filter.outputs.code == 'true'
       uses: actions/setup-go@v5
       with:
         go-version-file: 'go.mod' # 自动读取 go.mod 里的版本
         cache: true               # 缓存 Go 依赖，提升后续构建速度
 
-    # 3. 安装 Protobuf 编译器与代码生成插件（版本固定，避免 @latest 漂移）
+    # 4. 安装 Protobuf 编译器与代码生成插件（版本固定，避免 @latest 漂移）
     - name: Install Protoc
+      if: steps.filter.outputs.code == 'true'
       run: |
         sudo apt-get update
         sudo apt-get install -y protobuf-compiler
@@ -55,15 +79,17 @@ jobs:
         # 写入 GITHUB_PATH 只对后续 step 生效
         echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
-    # 4. 重新生成 gRPC 代码，并与仓库中提交的生成物对比。
+    # 5. 重新生成 gRPC 代码，并与仓库中提交的生成物对比。
     #    生成物是提交进仓库的，这里保证“改了 .proto 但忘了 make proto”能被 CI 拦下来
     - name: Verify generated gRPC code is up to date
+      if: steps.filter.outputs.code == 'true'
       run: |
         make proto
         git diff --exit-code -- api/proto
 
-    # 5. 格式检查
+    # 6. 格式检查
     - name: Check formatting
+      if: steps.filter.outputs.code == 'true'
       run: |
         unformatted=$(gofmt -l .)
         if [ -n "$unformatted" ]; then
@@ -72,31 +98,36 @@ jobs:
           exit 1
         fi
 
-    # 6. 静态检查与编译
+    # 7. 静态检查与编译
     - name: Build & Vet
+      if: steps.filter.outputs.code == 'true'
       run: |
         go build ./...
         go vet ./...
 
-    # 7. 运行并发数据竞争测试
+    # 8. 运行并发数据竞争测试
     - name: Run Tests with Race Detector
+      if: steps.filter.outputs.code == 'true'
       # -race 开启数据竞争检测，-count=1 确保不走缓存真实跑一遍
       run: go test -race -count=1 ./...
 
-    # 8. 安装端到端测试依赖（同样固定版本）
+    # 9. 安装端到端测试依赖（同样固定版本）
     - name: Install E2E dependencies
+      if: steps.filter.outputs.code == 'true'
       run: |
         sudo apt-get install -y jq
         go install github.com/fullstorydev/grpcurl/cmd/grpcurl@${{ env.GRPCURL_VERSION }}
         echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
-    # 9. 端到端测试：test.sh 自带编译、三节点集群启动、扩缩容/快照恢复与清理
+    # 10. 端到端测试：test.sh 自带编译、三节点集群启动、扩缩容/快照恢复与清理
     - name: E2E - Cluster Lifecycle (test.sh)
+      if: steps.filter.outputs.code == 'true'
       run: ./test.sh
 
-    # 10. 分布式锁测试：test_lock.sh 假定 127.0.0.1:10001 上已有可用集群，
+    # 11. 分布式锁测试：test_lock.sh 假定 127.0.0.1:10001 上已有可用集群，
     #     所以这里先起一套干净的本地三节点集群，并在 step 结束时回收进程
     - name: E2E - Distributed Lock (test_lock.sh)
+      if: steps.filter.outputs.code == 'true'
       run: |
         rm -rf data test_logs
         go build -o mini-etcd-e2e ./cmd/mini-etcd
@@ -125,9 +156,9 @@ jobs:
 
         ./test_lock.sh
 
-    # 11. E2E 失败时上传节点日志，方便在 Actions 页面直接定位问题
+    # 12. E2E 失败时上传节点日志，方便在 Actions 页面直接定位问题
     - name: Upload E2E logs
-      if: failure()
+      if: failure() && steps.filter.outputs.code == 'true'
       uses: actions/upload-artifact@v4
       with:
         name: e2e-logs
@@ -141,6 +172,9 @@ jobs:
     needs: build-and-test # 依赖指定的 job 成功完成后才会执行
     runs-on: ubuntu-latest
     timeout-minutes: 20
+
+    # 只有在 build-and-test 检测到代码有变动时才构建镜像，避免无意义的重复构建
+    if: needs.build-and-test.outputs.code_changed == 'true'
 
     # 必须赋予写入 Packages 的权限
     permissions:

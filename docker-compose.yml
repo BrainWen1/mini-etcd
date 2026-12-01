@@ -1,0 +1,105 @@
+services:
+  # ==================== Mini-Etcd 集群 ====================
+  minietcd-1:
+    image: ghcr.io/brainwen1/mini-etcd:latest # 从我的 GitHub Packages 拉取镜像，避免每次都本地构建
+    container_name: minietcd-1
+    # 作为启动参数传给 Dockerfile 的 ENTRYPOINT (/app/mini-etcd)
+    # 注意：-raft-addr 和 -grpc-addr 必须监听 0.0.0.0，且集群通信使用容器名
+    command: >
+      -id 1 
+      -raft-addr "0.0.0.0:8001" 
+      -grpc-addr "0.0.0.0:10001" 
+      -peers "1=minietcd-1:8001,2=minietcd-2:8002,3=minietcd-3:8003" 
+      -grpc-peers "1=minietcd-1:10001,2=minietcd-2:10002,3=minietcd-3:10003"
+    ports:
+      - "10001:10001" # gRPC
+      - "8001:8001"   # Raft
+      - "2113:2113"   # Metrics
+    volumes:
+      # 必须用命名卷：镜像内进程以 uid 10001 运行，而 Docker 自动创建的
+      # 宿主机绑定目录归 root 所有，节点会因无法创建 WAL 目录而启动失败
+      - node1-data:/app/data
+    networks:
+      - minietcd-net
+
+  minietcd-2:
+    image: ghcr.io/brainwen1/mini-etcd:latest
+    container_name: minietcd-2
+    command: >
+      -id 2 
+      -raft-addr "0.0.0.0:8002" 
+      -grpc-addr "0.0.0.0:10002" 
+      -peers "1=minietcd-1:8001,2=minietcd-2:8002,3=minietcd-3:8003" 
+      -grpc-peers "1=minietcd-1:10001,2=minietcd-2:10002,3=minietcd-3:10003"
+    ports:
+      - "10002:10002"
+      - "8002:8002"
+      - "2114:2114"
+    volumes:
+      - node2-data:/app/data
+    networks:
+      - minietcd-net
+
+  minietcd-3:
+    image: ghcr.io/brainwen1/mini-etcd:latest
+    container_name: minietcd-3
+    command: >
+      -id 3 
+      -raft-addr "0.0.0.0:8003" 
+      -grpc-addr "0.0.0.0:10003" 
+      -peers "1=minietcd-1:8001,2=minietcd-2:8002,3=minietcd-3:8003" 
+      -grpc-peers "1=minietcd-1:10001,2=minietcd-2:10002,3=minietcd-3:10003"
+    ports:
+      - "10003:10003"
+      - "8003:8003"
+      - "2115:2115"
+    volumes:
+      - node3-data:/app/data
+    networks:
+      - minietcd-net
+
+  # ==================== 监控栈 ====================
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: minietcd-prometheus
+    restart: unless-stopped
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prom-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    ports:
+      - "9090:9090"
+    networks:
+      - minietcd-net # 注意：Prometheus 需要和 Mini-Etcd 集群在同一网络下，才能通过容器名访问各节点的 metrics 端口
+    depends_on:
+      - minietcd-1
+      - minietcd-2
+      - minietcd-3
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    container_name: minietcd-grafana
+    restart: unless-stopped
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - minietcd-net # 同样要和 Mini-Etcd 集群在同一网络下
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:
+  prom-data:
+  grafana-data:
+
+networks:
+  minietcd-net:
+    driver: bridge # bridge 网络模式允许容器通过容器名互相访问，适合在同一台宿主机上运行的多个容器组成的集群

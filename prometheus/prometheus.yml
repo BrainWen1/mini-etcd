@@ -7,4 +7,8 @@ scrape_configs:
   - job_name: 'minietcd'
     static_configs:
       # metrics 端口为 2112 + nodeID
-      - targets: ['host.docker.internal:2113', 'host.docker.internal:2114', 'host.docker.internal:2115', 'host.docker.internal:2116']
+      # 注意：这里的端口必须与 docker-compose.yml 中的 ports 配置一致
+      - targets:
+        - 'minietcd-1:2113' # 直接通过容器名访问
+        - 'minietcd-2:2114'
+        - 'minietcd-3:2115'
