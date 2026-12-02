@@ -130,6 +130,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to get consistent index for node %d: %v", id, err)
 	}
+	if snap != nil && len(snap.Data) > 0 {
+		// 幂等表不在 bbolt 里，即使快照比 bbolt 旧、不需要恢复 MVCC 状态，
+		// 也必须把幂等表恢复出来：raft 会从快照索引开始重放日志，缺少这部分
+		// 请求 ID 会让本节点对重复日志做出与其他节点不同的决策。
+		if err := applier.RestoreIdempotentFromSnapshot(snap.Data); err != nil {
+			log.Fatalf("Failed to restore idempotent table from snapshot: %v", err)
+		}
+	}
 	if snap != nil && len(snap.Data) > 0 && snap.Metadata.Index > backendIndex {
 		log.Printf("[Node %d] 从磁盘加载快照，恢复状态机数据 (index=%d)", id, snap.Metadata.Index)
 		if err := applier.ApplySnapshot(*snap); err != nil { // 将快照应用到状态机

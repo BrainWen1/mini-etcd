@@ -33,7 +33,9 @@ type PutRequest struct {
 	Key   string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
 	Value string                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
 	// 可选：绑定的租约 ID，0 表示不绑定。租约过期后该 key 会被自动删除。
-	LeaseId       int64 `protobuf:"varint,3,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	LeaseId int64 `protobuf:"varint,3,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	// SDK 侧生成的唯一请求 ID，服务端用它做幂等处理，避免重复写入
+	RequestID     string `protobuf:"bytes,4,opt,name=requestID,proto3" json:"requestID,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -87,6 +89,13 @@ func (x *PutRequest) GetLeaseId() int64 {
 		return x.LeaseId
 	}
 	return 0
+}
+
+func (x *PutRequest) GetRequestID() string {
+	if x != nil {
+		return x.RequestID
+	}
+	return ""
 }
 
 // 保留专用响应消息（而不是 google.protobuf.Empty），便于后续追加字段。
@@ -224,8 +233,10 @@ func (x *GetResponse) GetKv() *KeyValue {
 }
 
 type DeleteRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Key           string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Key   string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	// SDK 侧生成的唯一请求 ID，服务端用它做幂等处理，避免重复写入
+	RequestID     string `protobuf:"bytes,4,opt,name=requestID,proto3" json:"requestID,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -263,6 +274,13 @@ func (*DeleteRequest) Descriptor() ([]byte, []int) {
 func (x *DeleteRequest) GetKey() string {
 	if x != nil {
 		return x.Key
+	}
+	return ""
+}
+
+func (x *DeleteRequest) GetRequestID() string {
+	if x != nil {
+		return x.RequestID
 	}
 	return ""
 }
@@ -533,10 +551,12 @@ func (x *Operation) GetLeaseId() int64 {
 // TxnRequest 描述一个事务：compares 之间是 AND 关系，
 // 全部成立执行 success 分支，否则执行 failure 分支。
 type TxnRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Compares      []*Compare             `protobuf:"bytes,1,rep,name=compares,proto3" json:"compares,omitempty"`
-	Success       []*Operation           `protobuf:"bytes,2,rep,name=success,proto3" json:"success,omitempty"`
-	Failure       []*Operation           `protobuf:"bytes,3,rep,name=failure,proto3" json:"failure,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Compares []*Compare             `protobuf:"bytes,1,rep,name=compares,proto3" json:"compares,omitempty"`
+	Success  []*Operation           `protobuf:"bytes,2,rep,name=success,proto3" json:"success,omitempty"`
+	Failure  []*Operation           `protobuf:"bytes,3,rep,name=failure,proto3" json:"failure,omitempty"`
+	// SDK 侧生成的唯一请求 ID，服务端用它做幂等处理，避免重复写入
+	RequestID     string `protobuf:"bytes,4,opt,name=requestID,proto3" json:"requestID,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -590,6 +610,13 @@ func (x *TxnRequest) GetFailure() []*Operation {
 		return x.Failure
 	}
 	return nil
+}
+
+func (x *TxnRequest) GetRequestID() string {
+	if x != nil {
+		return x.RequestID
+	}
+	return ""
 }
 
 type TxnResponse struct {
@@ -1158,21 +1185,23 @@ var File_kv_proto protoreflect.FileDescriptor
 const file_kv_proto_rawDesc = "" +
 	"\n" +
 	"\bkv.proto\x12\vminietcd.v1\x1a\n" +
-	"etcd.proto\"O\n" +
+	"etcd.proto\"m\n" +
 	"\n" +
 	"PutRequest\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value\x12\x19\n" +
-	"\blease_id\x18\x03 \x01(\x03R\aleaseId\"\r\n" +
+	"\blease_id\x18\x03 \x01(\x03R\aleaseId\x12\x1c\n" +
+	"\trequestID\x18\x04 \x01(\tR\trequestID\"\r\n" +
 	"\vPutResponse\":\n" +
 	"\n" +
 	"GetRequest\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x1a\n" +
 	"\brevision\x18\x02 \x01(\x04R\brevision\"4\n" +
 	"\vGetResponse\x12%\n" +
-	"\x02kv\x18\x01 \x01(\v2\x15.minietcd.v1.KeyValueR\x02kv\"!\n" +
+	"\x02kv\x18\x01 \x01(\v2\x15.minietcd.v1.KeyValueR\x02kv\"?\n" +
 	"\rDeleteRequest\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\"\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x1c\n" +
+	"\trequestID\x18\x04 \x01(\tR\trequestID\"\x10\n" +
 	"\x0eDeleteResponse\"<\n" +
 	"\fRangeRequest\x12\x16\n" +
 	"\x06prefix\x18\x01 \x01(\tR\x06prefix\x12\x14\n" +
@@ -1187,12 +1216,13 @@ const file_kv_proto_rawDesc = "" +
 	"\x02op\x18\x01 \x01(\x0e2\x1a.minietcd.v1.OperationTypeR\x02op\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x03 \x01(\tR\x05value\x12\x19\n" +
-	"\blease_id\x18\x04 \x01(\x03R\aleaseId\"\xa2\x01\n" +
+	"\blease_id\x18\x04 \x01(\x03R\aleaseId\"\xc0\x01\n" +
 	"\n" +
 	"TxnRequest\x120\n" +
 	"\bcompares\x18\x01 \x03(\v2\x14.minietcd.v1.CompareR\bcompares\x120\n" +
 	"\asuccess\x18\x02 \x03(\v2\x16.minietcd.v1.OperationR\asuccess\x120\n" +
-	"\afailure\x18\x03 \x03(\v2\x16.minietcd.v1.OperationR\afailure\"+\n" +
+	"\afailure\x18\x03 \x03(\v2\x16.minietcd.v1.OperationR\afailure\x12\x1c\n" +
+	"\trequestID\x18\x04 \x01(\tR\trequestID\"+\n" +
 	"\vTxnResponse\x12\x1c\n" +
 	"\tsucceeded\x18\x01 \x01(\bR\tsucceeded\"_\n" +
 	"\fWatchRequest\x12\x10\n" +

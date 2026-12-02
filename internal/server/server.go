@@ -210,8 +210,10 @@ func (s *Server) validateLeases(leaseIDs []int64) error {
 	return nil
 }
 
-// HandlePut 处理客户端的 PUT 请求，提交给 Raft 提议
-func (s *Server) HandlePut(key, value string, leaseID int64) types.Result {
+// HandlePut 处理客户端的 PUT 请求，提交给 Raft 提议。
+// clientRequestID 由客户端生成，随日志复制，供状态机做幂等去重；
+// HTTP 等没有客户端请求 ID 的入口传空字符串即可。
+func (s *Server) HandlePut(key, value string, leaseID int64, clientRequestID string) types.Result {
 	if leaseID > 0 {
 		if err := s.validateLeases([]int64{leaseID}); err != nil {
 			metrics.APIRequestsTotal.WithLabelValues("PUT", "400").Inc() // 统计无效租约的请求
@@ -219,7 +221,7 @@ func (s *Server) HandlePut(key, value string, leaseID int64) types.Result {
 		}
 	}
 	reqID := s.nextRequestID()
-	cmd, err := types.EncodePutCommand(reqID, key, value, leaseID)
+	cmd, err := types.EncodePutCommandWithClientID(reqID, clientRequestID, key, value, leaseID)
 	if err != nil {
 		metrics.APIRequestsTotal.WithLabelValues("PUT", "500").Inc() // 统计编码失败的请求
 		return types.Result{Succeeded: false, Err: fmt.Errorf("encode command failed: %w", err)}
@@ -267,10 +269,11 @@ func (s *Server) HandleGetAtRevision(key string, rev uint64) (string, error) {
 	return s.mvcc.GetAtRevision(key, rev)
 }
 
-// HandleDelete 处理客户端的 DELETE 请求，提交给 Raft 提议
-func (s *Server) HandleDelete(key string) types.Result {
+// HandleDelete 处理客户端的 DELETE 请求，提交给 Raft 提议。
+// clientRequestID 的语义同 HandlePut。
+func (s *Server) HandleDelete(key string, clientRequestID string) types.Result {
 	reqID := s.nextRequestID()
-	cmd, err := types.EncodeDeleteCommand(reqID, key)
+	cmd, err := types.EncodeDeleteCommandWithClientID(reqID, clientRequestID, key)
 	if err != nil {
 		metrics.APIRequestsTotal.WithLabelValues("DELETE", "500").Inc() // 统计编码失败的请求
 		return types.Result{Succeeded: false, Err: fmt.Errorf("encode command failed: %w", err)}
@@ -281,12 +284,14 @@ func (s *Server) HandleDelete(key string) types.Result {
 
 // HandleTxn 处理客户端的 TXN 请求：提交事务命令，由状态机在 Apply 时
 // 在同一 bbolt 事务中评估 compares 并执行 success/failure 分支。
-func (s *Server) HandleTxn(compares []types.Compare, success, failure []types.Operation) types.Result {
+// clientRequestID 的语义同 HandlePut。
+func (s *Server) HandleTxn(compares []types.Compare, success, failure []types.Operation, clientRequestID string) types.Result {
 	txnCmd := types.TxnCommand{
-		RequestID: s.nextRequestID(),
-		Compares:  compares,
-		Success:   success,
-		Failure:   failure,
+		RequestID:       s.nextRequestID(),
+		ClientRequestID: clientRequestID,
+		Compares:        compares,
+		Success:         success,
+		Failure:         failure,
 	}
 	// 写进 Raft 日志前先校验：非法命令一旦进入日志，每次重放都会失败
 	if err := types.ValidateTxnCommand(txnCmd); err != nil {

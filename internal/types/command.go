@@ -18,10 +18,14 @@ type CommandType struct {
 // 不会因为分隔符出现在数据里而把命令解析错。
 type Command struct {
 	RequestID string `json:"request_id"`
-	Op        string `json:"op"`
-	Key       string `json:"key"`
-	Value     string `json:"value"`
-	LeaseID   int64  `json:"lease_id,omitempty"` // 可选字段，绑定的 LeaseID
+	// ClientRequestID 是客户端为一次逻辑写请求生成的唯一 ID。
+	// 它必须随命令一起进入 Raft 日志：只有所有节点在 Apply 时看到同一个 ID，
+	// 幂等去重才是确定性的（幂等表在状态机里，而不是某个 Leader 进程的内存里）。
+	ClientRequestID string `json:"client_request_id,omitempty"`
+	Op              string `json:"op"`
+	Key             string `json:"key"`
+	Value           string `json:"value"`
+	LeaseID         int64  `json:"lease_id,omitempty"` // 可选字段，绑定的 LeaseID
 }
 
 // DecodeCommandType 只解析日志条目的信封（request_id 与操作类型）。
@@ -34,14 +38,40 @@ func DecodeCommandType(data []byte) (CommandType, bool) {
 	return ct, true
 }
 
-// EncodePutCommand 把 PUT 请求编码成可以写进 Raft 日志的字节流
+// EncodePutCommand 把 PUT 请求编码成可以写进 Raft 日志的字节流。
+// 供 HTTP 等没有客户端请求 ID 的入口使用。
 func EncodePutCommand(requestID, key, value string, leaseID int64) ([]byte, error) {
-	return json.Marshal(Command{RequestID: requestID, Op: "PUT", Key: key, Value: value, LeaseID: leaseID})
+	return EncodePutCommandWithClientID(requestID, "", key, value, leaseID)
 }
 
-// EncodeDeleteCommand 把 DELETE 请求编码成可以写进 Raft 日志的字节流
+// EncodePutCommandWithClientID 与 EncodePutCommand 相同，但额外携带客户端的
+// 请求 ID，供状态机做跨节点、跨 Leader 切换的幂等去重。
+func EncodePutCommandWithClientID(requestID, clientRequestID, key, value string, leaseID int64) ([]byte, error) {
+	return json.Marshal(Command{
+		RequestID:       requestID,
+		ClientRequestID: clientRequestID,
+		Op:              "PUT",
+		Key:             key,
+		Value:           value,
+		LeaseID:         leaseID,
+	})
+}
+
+// EncodeDeleteCommand 把 DELETE 请求编码成可以写进 Raft 日志的字节流。
+// 供 HTTP 等没有客户端请求 ID 的入口使用。
 func EncodeDeleteCommand(requestID, key string) ([]byte, error) {
-	return json.Marshal(Command{RequestID: requestID, Op: "DELETE", Key: key})
+	return EncodeDeleteCommandWithClientID(requestID, "", key)
+}
+
+// EncodeDeleteCommandWithClientID 与 EncodeDeleteCommand 相同，但额外携带
+// 客户端的请求 ID，供状态机做幂等去重。
+func EncodeDeleteCommandWithClientID(requestID, clientRequestID, key string) ([]byte, error) {
+	return json.Marshal(Command{
+		RequestID:       requestID,
+		ClientRequestID: clientRequestID,
+		Op:              "DELETE",
+		Key:             key,
+	})
 }
 
 // DecodeCommand 解析日志中的 PUT/DELETE 命令。
@@ -103,11 +133,15 @@ type Operation struct {
 
 // TxnCommand 定义完整的事务命令
 type TxnCommand struct {
-	RequestID string      `json:"request_id"`
-	Op        string      `json:"op"`       // 固定为 "TXN"
-	Compares  []Compare   `json:"compares"` // If 条件（多个条件之间是 AND）
-	Success   []Operation `json:"success"`  // Then 分支
-	Failure   []Operation `json:"failure"`  // Else 分支
+	RequestID string `json:"request_id"`
+	// ClientRequestID 是客户端为一次逻辑事务生成的唯一 ID，随日志一起复制。
+	// 状态机据此在 Apply 时去重：同一个 ID 的事务即使因为客户端重试进入日志
+	// 两次，也只会被执行一次，且两次都返回第一次的执行结果。
+	ClientRequestID string      `json:"client_request_id,omitempty"`
+	Op              string      `json:"op"`       // 固定为 "TXN"
+	Compares        []Compare   `json:"compares"` // If 条件（多个条件之间是 AND）
+	Success         []Operation `json:"success"`  // Then 分支
+	Failure         []Operation `json:"failure"`  // Else 分支
 }
 
 // EncodeTxnCommand 把事务请求编码成可以写进 Raft 日志的字节流

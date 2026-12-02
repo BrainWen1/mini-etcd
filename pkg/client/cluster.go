@@ -14,7 +14,7 @@ func (c *Client) MemberAdd(ctx context.Context, id uint64, raftAddr string, grpc
 	}
 
 	var lastErr error
-	for i := 0; i < len(c.clusterClient); i++ {
+	for i := 0; i < c.attemptCount(len(c.clusterClient)); i++ {
 		client := c.nextClusterClient()
 		_, err := client.MemberAdd(ctx, req)
 
@@ -38,7 +38,7 @@ func (c *Client) MemberRemove(ctx context.Context, id uint64) error {
 	}
 
 	var lastErr error
-	for i := 0; i < len(c.clusterClient); i++ {
+	for i := 0; i < c.attemptCount(len(c.clusterClient)); i++ {
 		client := c.nextClusterClient()
 		_, err := client.MemberRemove(ctx, req)
 

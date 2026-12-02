@@ -21,6 +21,8 @@ message PutRequest {
   string value = 2;
   // 可选：绑定的租约 ID，0 表示不绑定。租约过期后该 key 会被自动删除。
   int64 lease_id = 3;
+  // SDK 侧生成的唯一请求 ID，服务端用它做幂等处理，避免重复写入
+  string requestID = 4;
 }
 // 保留专用响应消息（而不是 google.protobuf.Empty），便于后续追加字段。
 message PutResponse {}
@@ -36,6 +38,8 @@ message GetResponse {
 
 message DeleteRequest {
   string key = 1;
+  // SDK 侧生成的唯一请求 ID，服务端用它做幂等处理，避免重复写入
+  string requestID = 4;
 }
 message DeleteResponse {}
 
@@ -69,6 +73,8 @@ message TxnRequest {
   repeated Compare compares = 1;
   repeated Operation success = 2;
   repeated Operation failure = 3;
+  // SDK 侧生成的唯一请求 ID，服务端用它做幂等处理，避免重复写入
+  string requestID = 4;
 }
 message TxnResponse {
   // 是否走了 success 分支。分布式锁场景必须检查该字段，

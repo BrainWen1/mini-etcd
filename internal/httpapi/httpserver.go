@@ -148,7 +148,7 @@ func (h *HTTPServer) handlePut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 调用底层的 HandlePut（同步等待落盘）
-	res := h.srv.HandlePut(req.Key, req.Value, req.LeaseID)
+	res := h.srv.HandlePut(req.Key, req.Value, req.LeaseID, "")
 	if res.Err != nil {
 		writeError(w, http.StatusInternalServerError, res.Err.Error())
 		return
@@ -230,7 +230,7 @@ func (h *HTTPServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 调用底层的 HandleDelete（同步等待落盘）
-	res := h.srv.HandleDelete(key)
+	res := h.srv.HandleDelete(key, "")
 	if res.Err != nil {
 		writeError(w, http.StatusInternalServerError, res.Err.Error())
 		return
@@ -309,7 +309,7 @@ func (h *HTTPServer) handleTxn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 调用底层的 HandleTxn（同步等待落盘）
-	res := h.srv.HandleTxn(req.Compares, req.Success, req.Failure)
+	res := h.srv.HandleTxn(req.Compares, req.Success, req.Failure, "")
 	if res.Err != nil {
 		writeError(w, http.StatusInternalServerError, res.Err.Error())
 		return

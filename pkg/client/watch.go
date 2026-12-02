@@ -110,7 +110,7 @@ func (c *Client) watchStream(ctx context.Context, key string, isPrefix bool, sta
 	}
 
 	var lastErr error
-	for i := 0; i < len(c.watchClients); i++ {
+	for i := 0; i < c.attemptCount(len(c.watchClients)); i++ {
 		stream, err := c.nextWatchClient().Watch(ctx, req)
 		if err == nil {
 			// 成功建立流，返回给上层

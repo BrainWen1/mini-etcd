@@ -21,7 +21,7 @@ func (c *Client) LeaseGrant(ctx context.Context, ttl int64) (int64, error) {
 
 	var lastErr error
 	// 每个节点尝试一次，直到成功或所有节点都失败
-	for i := 0; i < len(c.leaseClients); i++ {
+	for i := 0; i < c.attemptCount(len(c.leaseClients)); i++ {
 		client := c.nextLeaseClient()
 		resp, err := client.LeaseGrant(ctx, req)
 		if err == nil {
@@ -42,7 +42,7 @@ func (c *Client) LeaseRevoke(ctx context.Context, leaseID int64) error {
 	req := &etcdpb.LeaseRevokeRequest{LeaseId: leaseID}
 
 	var lastErr error
-	for i := 0; i < len(c.leaseClients); i++ {
+	for i := 0; i < c.attemptCount(len(c.leaseClients)); i++ {
 		client := c.nextLeaseClient()
 		_, err := client.LeaseRevoke(ctx, req)
 		if err == nil {
@@ -69,7 +69,7 @@ func (c *Client) LeaseKeepAlive(ctx context.Context, leaseID int64) error {
 	req := &etcdpb.LeaseKeepAliveRequest{LeaseId: leaseID}
 
 	var lastErr error
-	for i := 0; i < len(c.leaseClients); i++ {
+	for i := 0; i < c.attemptCount(len(c.leaseClients)); i++ {
 		client := c.nextLeaseClient()
 
 		// 为这一次尝试派生可取消的 ctx：函数返回时 cancel，流随之关闭。

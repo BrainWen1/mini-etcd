@@ -4,18 +4,29 @@ import (
 	"context"
 	etcdpb "mini-etcd/api/proto"
 
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
+func generateRequestID() string {
+	// NewString() 底层会生成一个 v4（纯随机）的 UUID，并直接转成字符串
+	return uuid.NewString()
+}
+
 // Put 封装 KV Put 操作
 func (c *Client) Put(ctx context.Context, key, value string, leaseID int64) error {
 	// 构造请求体
-	req := &etcdpb.PutRequest{Key: key, Value: value, LeaseId: leaseID}
+	req := &etcdpb.PutRequest{
+		Key:       key,
+		Value:     value,
+		LeaseId:   leaseID,
+		RequestID: generateRequestID(), // 生成唯一的 RequestID
+	}
 
 	var lastErr error
 	// 每个节点尝试一次，直到成功或所有节点都失败
-	for i := 0; i < len(c.kvClients); i++ {
+	for i := 0; i < c.attemptCount(len(c.kvClients)); i++ {
 		// 拿到当前索引的 client
 		client := c.nextKVClient()
 		_, err := client.Put(ctx, req)
@@ -41,7 +52,7 @@ func (c *Client) Get(ctx context.Context, key string) (string, error) {
 
 	var lastErr error
 	// 每个节点尝试一次，直到成功或所有节点都失败
-	for i := 0; i < len(c.kvClients); i++ {
+	for i := 0; i < c.attemptCount(len(c.kvClients)); i++ {
 		// 拿到当前索引的 client
 		client := c.nextKVClient()
 		resp, err := client.Get(ctx, req)
@@ -70,13 +81,14 @@ func (c *Client) Get(ctx context.Context, key string) (string, error) {
 func (c *Client) Txn(ctx context.Context, compares []*etcdpb.Compare, success, failure []*etcdpb.Operation) (bool, error) {
 	// 构造请求体
 	req := &etcdpb.TxnRequest{
-		Compares: compares,
-		Success:  success,
-		Failure:  failure,
+		Compares:  compares,
+		Success:   success,
+		Failure:   failure,
+		RequestID: generateRequestID(), // 生成唯一的 RequestID
 	}
 
 	var lastErr error
-	for i := 0; i < len(c.kvClients); i++ {
+	for i := 0; i < c.attemptCount(len(c.kvClients)); i++ {
 		client := c.nextKVClient()
 		resp, err := client.Txn(ctx, req)
 		if err == nil {
@@ -95,10 +107,13 @@ func (c *Client) Txn(ctx context.Context, compares []*etcdpb.Compare, success, f
 // Delete 删除指定的键
 func (c *Client) Delete(ctx context.Context, key string) error {
 	// 构造请求体
-	req := &etcdpb.DeleteRequest{Key: key}
+	req := &etcdpb.DeleteRequest{
+		Key:       key,
+		RequestID: generateRequestID(), // 生成唯一的 RequestID
+	}
 
 	var lastErr error
-	for i := 0; i < len(c.kvClients); i++ {
+	for i := 0; i < c.attemptCount(len(c.kvClients)); i++ {
 		client := c.nextKVClient()
 		_, err := client.Delete(ctx, req)
 		if err == nil {
@@ -120,7 +135,7 @@ func (c *Client) Range(ctx context.Context, prefix string, limit int64) (map[str
 	req := &etcdpb.RangeRequest{Prefix: prefix, Limit: limit}
 
 	var lastErr error
-	for i := 0; i < len(c.kvClients); i++ {
+	for i := 0; i < c.attemptCount(len(c.kvClients)); i++ {
 		client := c.nextKVClient()
 		resp, err := client.Range(ctx, req)
 		if err == nil {

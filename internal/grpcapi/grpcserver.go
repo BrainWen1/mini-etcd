@@ -183,7 +183,12 @@ func (g *GRPCServer) closeConns() {
 
 // Put 写入一个 key。lease > 0 时把 key 绑定到租约，租约过期后 key 自动删除。
 func (g *GRPCServer) Put(ctx context.Context, req *etcdpb.PutRequest) (*etcdpb.PutResponse, error) {
-	// 校验参数
+	// requestID 会随 Raft 日志一起复制，真正的幂等判断在状态机 Apply 里完成。
+	// 这里只限制长度，避免异常数据把日志撑大。
+	clientRequestID := req.GetRequestID()
+	if err := validateClientRequestID(clientRequestID); err != nil {
+		return nil, invalidArgument(err)
+	}
 	// req.GetKey() 是由 protoc 自动生成的 getter 方法，用于获取 protobuf 字段的值。
 	if err := validateKey(req.GetKey()); err != nil {
 		return nil, invalidArgument(err)
@@ -211,7 +216,8 @@ func (g *GRPCServer) Put(ctx context.Context, req *etcdpb.PutRequest) (*etcdpb.P
 	}
 
 	// 本节点是 Leader，直接在状态机里处理请求
-	if res := g.srv.HandlePut(req.GetKey(), req.GetValue(), req.GetLeaseId()); res.Err != nil {
+	res := g.srv.HandlePut(req.GetKey(), req.GetValue(), req.GetLeaseId(), clientRequestID)
+	if res.Err != nil {
 		return nil, toStatus(res.Err)
 	}
 	return &etcdpb.PutResponse{}, nil
@@ -245,6 +251,11 @@ func (g *GRPCServer) Get(ctx context.Context, req *etcdpb.GetRequest) (*etcdpb.G
 
 // Delete 删除一个 key（写入墓碑，历史版本仍然保留到 GC 为止）。
 func (g *GRPCServer) Delete(ctx context.Context, req *etcdpb.DeleteRequest) (*etcdpb.DeleteResponse, error) {
+	// 幂等判断在状态机 Apply 里完成，这里只限制请求 ID 的长度。
+	clientRequestID := req.GetRequestID()
+	if err := validateClientRequestID(clientRequestID); err != nil {
+		return nil, invalidArgument(err)
+	}
 	if err := validateKey(req.GetKey()); err != nil {
 		return nil, invalidArgument(err)
 	}
@@ -262,7 +273,8 @@ func (g *GRPCServer) Delete(ctx context.Context, req *etcdpb.DeleteRequest) (*et
 	}
 
 	// 本节点是 Leader，直接在状态机里处理请求
-	if res := g.srv.HandleDelete(req.GetKey()); res.Err != nil {
+	res := g.srv.HandleDelete(req.GetKey(), clientRequestID)
+	if res.Err != nil {
 		return nil, toStatus(res.Err)
 	}
 	return &etcdpb.DeleteResponse{}, nil
@@ -288,6 +300,12 @@ func (g *GRPCServer) Range(ctx context.Context, req *etcdpb.RangeRequest) (*etcd
 
 // Txn 在状态机的同一个 bbolt 事务里评估 compares 并执行 success/failure 分支。
 func (g *GRPCServer) Txn(ctx context.Context, req *etcdpb.TxnRequest) (*etcdpb.TxnResponse, error) {
+	// 幂等判断在状态机 Apply 里完成，这里只限制请求 ID 的长度。
+	clientRequestID := req.GetRequestID()
+	if err := validateClientRequestID(clientRequestID); err != nil {
+		return nil, invalidArgument(err)
+	}
+
 	compares, err := comparesFromProto(req.GetCompares())
 	if err != nil {
 		return nil, invalidArgument(err)
@@ -315,7 +333,7 @@ func (g *GRPCServer) Txn(ctx context.Context, req *etcdpb.TxnRequest) (*etcdpb.T
 	}
 
 	// 本节点是 Leader，直接在状态机里处理请求
-	res := g.srv.HandleTxn(compares, success, failure)
+	res := g.srv.HandleTxn(compares, success, failure, clientRequestID)
 	if res.Err != nil {
 		return nil, toStatus(res.Err)
 	}
@@ -623,6 +641,24 @@ func validateKey(key string) error {
 	}
 	if strings.ContainsRune(key, 0) {
 		return errors.New("key must not contain NUL byte")
+	}
+	return nil
+}
+
+// maxClientRequestIDLen 限制客户端请求 ID 的长度。
+// 请求 ID 会被写进 Raft 日志并在每个节点上保留，必须防止任意长度的输入。
+const maxClientRequestIDLen = 128
+
+// validateClientRequestID 校验客户端幂等请求 ID。
+// 空字符串表示调用方不做幂等去重（HTTP 入口、旧客户端），是合法的。
+//
+// 这里不强制 UUID 格式：请求 ID 的语义是"客户端自选的唯一字符串"，
+// 强制 UUID 会让非 UUID 客户端无法使用，而且 uuid.Parse 接受多种文本形式
+// （带大括号、urn:uuid: 前缀等），同一个 UUID 的不同写法会变成不同的 key，
+// 反而绕过去重。
+func validateClientRequestID(id string) error {
+	if len(id) > maxClientRequestIDLen {
+		return fmt.Errorf("request id is too long: %d bytes (max %d)", len(id), maxClientRequestIDLen)
 	}
 	return nil
 }

@@ -413,3 +413,250 @@ func TestApplierForceSyncAlwaysFlushes(t *testing.T) {
 		t.Fatalf("空刷时 ForceSync 提前返回，SyncCount = %d，期望 2", got)
 	}
 }
+
+// TestApplyPutIdempotentAcrossRetries 验证同一个客户端请求 ID 的重试只会执行一次。
+//
+// 客户端在"请求已提交、响应丢失"时会换节点重试。如果去重只存在于 Leader 进程的
+// 内存里，换了 Leader 就会再次执行；这里模拟两条携带同一 ClientRequestID 的日志，
+// 第二条即使内容不同也必须被跳过，否则说明去重没有落在状态机里。
+func TestApplyPutIdempotentAcrossRetries(t *testing.T) {
+	a := newTestApplier(t)
+
+	first, err := types.EncodePutCommandWithClientID("req-1", "client-put-1", "k", "v1", 0)
+	if err != nil {
+		t.Fatalf("EncodePutCommandWithClientID: %v", err)
+	}
+	if err := a.Apply([]raftpb.Entry{{Index: 1, Type: raftpb.EntryNormal, Data: first}}); err != nil {
+		t.Fatalf("Apply(first): %v", err)
+	}
+
+	// 重试：客户端请求 ID 相同，但请求体不同。去重生效时值应保持 v1。
+	retry, err := types.EncodePutCommandWithClientID("req-2", "client-put-1", "k", "v2", 0)
+	if err != nil {
+		t.Fatalf("EncodePutCommandWithClientID: %v", err)
+	}
+	waitCh := a.RegisterWaiter("req-2")
+	if err := a.Apply([]raftpb.Entry{{Index: 2, Type: raftpb.EntryNormal, Data: retry}}); err != nil {
+		t.Fatalf("Apply(retry): %v", err)
+	}
+	select {
+	case res := <-waitCh:
+		if res.Err != nil {
+			t.Fatalf("重复请求的等待者收到错误: %v", res.Err)
+		}
+	default:
+		t.Fatal("重复请求的等待者没有被通知")
+	}
+
+	if got, _ := a.Get("k"); got != "v1" {
+		t.Fatalf("Get(k) = %q, want v1：重复的 PUT 被再次执行了", got)
+	}
+}
+
+// TestApplyTxnIdempotentAcrossRetries 验证重复的事务不会被重新求值。
+//
+// 这是最危险的场景：第一次执行把 balance 从 100 改成 90，重试时 compare
+// （balance == 100）已经不成立，如果重新执行就会走 failure 分支把值改成 80，
+// 相当于一次重试改坏了数据。去重生效时必须返回第一次的 Succeeded=true，
+// 并保持 balance=90。
+func TestApplyTxnIdempotentAcrossRetries(t *testing.T) {
+	a := newTestApplier(t)
+
+	seed, err := types.EncodePutCommand("seed", "balance", "100", 0)
+	if err != nil {
+		t.Fatalf("EncodePutCommand(seed): %v", err)
+	}
+	if err := a.Apply([]raftpb.Entry{{Index: 1, Type: raftpb.EntryNormal, Data: seed}}); err != nil {
+		t.Fatalf("Apply(seed): %v", err)
+	}
+
+	newTxn := func(requestID string) []byte {
+		t.Helper()
+		data, err := types.EncodeTxnCommand(types.TxnCommand{
+			RequestID:       requestID,
+			ClientRequestID: "client-txn-1",
+			Compares:        []types.Compare{{Key: "balance", Op: "==", Value: "100"}},
+			Success:         []types.Operation{{Op: "PUT", Key: "balance", Value: "90"}},
+			Failure:         []types.Operation{{Op: "PUT", Key: "balance", Value: "80"}},
+		})
+		if err != nil {
+			t.Fatalf("EncodeTxnCommand(%s): %v", requestID, err)
+		}
+		return data
+	}
+
+	applyTxn := func(requestID string, index uint64) types.Result {
+		t.Helper()
+		waitCh := a.RegisterWaiter(requestID)
+		if err := a.Apply([]raftpb.Entry{{Index: index, Type: raftpb.EntryNormal, Data: newTxn(requestID)}}); err != nil {
+			t.Fatalf("Apply(%s): %v", requestID, err)
+		}
+		select {
+		case res := <-waitCh:
+			return res
+		default:
+			t.Fatalf("waiter %s 没有被通知", requestID)
+			return types.Result{}
+		}
+	}
+
+	if res := applyTxn("txn-1", 2); res.Err != nil || !res.Succeeded {
+		t.Fatalf("第一次事务结果 = %+v, want Succeeded=true", res)
+	}
+	if got, _ := a.Get("balance"); got != "90" {
+		t.Fatalf("第一次事务后 balance = %q, want 90", got)
+	}
+
+	// 重试：compare 已经不再成立。去重生效时应返回第一次的结果，而不是重新求值。
+	if res := applyTxn("txn-2", 3); res.Err != nil || !res.Succeeded {
+		t.Fatalf("重试事务结果 = %+v, want Succeeded=true（第一次的结果）", res)
+	}
+	if got, _ := a.Get("balance"); got != "90" {
+		t.Fatalf("重试后 balance = %q, want 90：重复的事务被重新求值了", got)
+	}
+}
+
+// TestApplyIdempotentWithinBatch 验证同一条重试请求与首次请求落在同一批日志里时，
+// 也只会执行一次。批内去重必须在进入 ApplyBatch 之前完成，否则两条日志会一起执行。
+func TestApplyIdempotentWithinBatch(t *testing.T) {
+	a := newTestApplier(t)
+
+	first, err := types.EncodePutCommandWithClientID("req-1", "client-batch-1", "k", "v1", 0)
+	if err != nil {
+		t.Fatalf("EncodePutCommandWithClientID: %v", err)
+	}
+	retry, err := types.EncodePutCommandWithClientID("req-2", "client-batch-1", "k", "v2", 0)
+	if err != nil {
+		t.Fatalf("EncodePutCommandWithClientID: %v", err)
+	}
+
+	wait1 := a.RegisterWaiter("req-1")
+	wait2 := a.RegisterWaiter("req-2")
+	entries := []raftpb.Entry{
+		{Index: 1, Type: raftpb.EntryNormal, Data: first},
+		{Index: 2, Type: raftpb.EntryNormal, Data: retry},
+	}
+	if err := a.Apply(entries); err != nil {
+		t.Fatalf("Apply(batch): %v", err)
+	}
+
+	for name, ch := range map[string]chan types.Result{"req-1": wait1, "req-2": wait2} {
+		select {
+		case res := <-ch:
+			if res.Err != nil {
+				t.Fatalf("waiter %s 收到错误: %v", name, res.Err)
+			}
+		default:
+			t.Fatalf("waiter %s 没有被通知", name)
+		}
+	}
+	if got, _ := a.Get("k"); got != "v1" {
+		t.Fatalf("Get(k) = %q, want v1：同批内的重复 PUT 被执行了", got)
+	}
+}
+
+// TestSnapshotCarriesIdempotentState 验证快照会带上幂等表。
+//
+// 只靠快照追赶的节点没有应用过快照之前的日志。如果快照不携带客户端请求 ID，
+// 它遇到"原日志在快照之前、重试日志在快照之后"的重复请求时会重新执行，
+// 而其他节点会跳过，导致状态机分歧。
+func TestSnapshotCarriesIdempotentState(t *testing.T) {
+	a := newTestApplier(t)
+
+	first, err := types.EncodePutCommandWithClientID("req-1", "client-snap-1", "k", "v1", 0)
+	if err != nil {
+		t.Fatalf("EncodePutCommandWithClientID: %v", err)
+	}
+	if err := a.Apply([]raftpb.Entry{{Index: 1, Type: raftpb.EntryNormal, Data: first}}); err != nil {
+		t.Fatalf("Apply(first): %v", err)
+	}
+
+	snapData, err := a.GetSnapshot()
+	if err != nil {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+
+	// b 只通过快照追赶，没有见过 Index=1 的原始日志。
+	b := newTestApplier(t)
+	if err := b.ApplySnapshot(raftpb.Snapshot{Data: snapData}); err != nil {
+		t.Fatalf("ApplySnapshot: %v", err)
+	}
+
+	// 快照之后到达的重试日志：幂等表随快照恢复后必须跳过它。
+	retry, err := types.EncodePutCommandWithClientID("req-2", "client-snap-1", "k", "v2", 0)
+	if err != nil {
+		t.Fatalf("EncodePutCommandWithClientID: %v", err)
+	}
+	waitCh := b.RegisterWaiter("req-2")
+	if err := b.Apply([]raftpb.Entry{{Index: 2, Type: raftpb.EntryNormal, Data: retry}}); err != nil {
+		t.Fatalf("Apply(retry): %v", err)
+	}
+	select {
+	case res := <-waitCh:
+		if res.Err != nil {
+			t.Fatalf("重复请求的等待者收到错误: %v", res.Err)
+		}
+	default:
+		t.Fatal("重复请求的等待者没有被通知")
+	}
+
+	if got, _ := b.Get("k"); got != "v1" {
+		t.Fatalf("Get(k) = %q, want v1：快照恢复后重复的 PUT 被再次执行了", got)
+	}
+}
+
+// TestRestoreIdempotentDoesNotTouchMVCC 验证重启场景：bbolt 比快照新时只恢复
+// 幂等表，不能覆盖本地更新的状态机数据，同时仍能识别快照之前的重复请求。
+func TestRestoreIdempotentDoesNotTouchMVCC(t *testing.T) {
+	a := newTestApplier(t)
+
+	first, err := types.EncodePutCommandWithClientID("req-1", "client-restart-1", "k", "v1", 0)
+	if err != nil {
+		t.Fatalf("EncodePutCommandWithClientID: %v", err)
+	}
+	if err := a.Apply([]raftpb.Entry{{Index: 1, Type: raftpb.EntryNormal, Data: first}}); err != nil {
+		t.Fatalf("Apply(first): %v", err)
+	}
+	snapData, err := a.GetSnapshot()
+	if err != nil {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+
+	// b 模拟重启后 bbolt 比快照新的节点：本地已有更新的 k=local。
+	b := newTestApplier(t)
+	local, err := types.EncodePutCommand("local", "k", "local", 0)
+	if err != nil {
+		t.Fatalf("EncodePutCommand(local): %v", err)
+	}
+	if err := b.Apply([]raftpb.Entry{{Index: 10, Type: raftpb.EntryNormal, Data: local}}); err != nil {
+		t.Fatalf("Apply(local): %v", err)
+	}
+
+	if err := b.RestoreIdempotentFromSnapshot(snapData); err != nil {
+		t.Fatalf("RestoreIdempotentFromSnapshot: %v", err)
+	}
+	if got, _ := b.Get("k"); got != "local" {
+		t.Fatalf("Get(k) = %q, want local：只恢复幂等表时不应覆盖 MVCC 状态", got)
+	}
+
+	// 快照之前的请求重试：幂等表已恢复，必须跳过。
+	retry, err := types.EncodePutCommandWithClientID("req-2", "client-restart-1", "k", "v2", 0)
+	if err != nil {
+		t.Fatalf("EncodePutCommandWithClientID: %v", err)
+	}
+	waitCh := b.RegisterWaiter("req-2")
+	if err := b.Apply([]raftpb.Entry{{Index: 11, Type: raftpb.EntryNormal, Data: retry}}); err != nil {
+		t.Fatalf("Apply(retry): %v", err)
+	}
+	select {
+	case res := <-waitCh:
+		if res.Err != nil {
+			t.Fatalf("重复请求的等待者收到错误: %v", res.Err)
+		}
+	default:
+		t.Fatal("重复请求的等待者没有被通知")
+	}
+	if got, _ := b.Get("k"); got != "local" {
+		t.Fatalf("Get(k) = %q, want local：重复的 PUT 被再次执行了", got)
+	}
+}
