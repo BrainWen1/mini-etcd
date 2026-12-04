@@ -9,13 +9,38 @@
 # 容器名（Docker Compose）、localhost 和回环地址；Raft 节点之间用
 # minietcd-N:800N 互连，宿主机上的 grpcurl 用 127.0.0.1:1000N 访问。
 # 这三个地址都必须能通过主机名校验，否则 mTLS 握手会失败。
+#
+# 局域网内的其他机器用 IP 直连时，TLS 会拿拨号地址去核对 SAN，
+# 所以这里还会自动把本机的局域网 IP 写进去，避免出现
+#   x509: certificate is valid for 127.0.0.1, not 192.168.1.20
+# 探测不到或多网卡时可以显式指定（多机部署时用 EXTRA_SAN 追加其他节点）：
+#   LAN_IP=192.168.1.20 ./generate_certs.sh
+#   EXTRA_SAN="IP:192.168.1.21,DNS:node-b" ./generate_certs.sh
 set -euo pipefail
 
 cd "$(dirname "$0")"
 
 CERT_DIR="${CERT_DIR:-certs}"
 DAYS="${DAYS:-3650}"
+
+# 取本机第一个非回环 IPv4。hostname -I 是 GNU 扩展；macOS 上退回 ipconfig。
+detect_lan_ip() {
+    if command -v hostname >/dev/null 2>&1; then
+        hostname -I 2>/dev/null | awk '{print $1}'
+    elif command -v ipconfig >/dev/null 2>&1; then
+        ipconfig getifaddr en0 2>/dev/null || true
+    fi
+}
+
+LAN_IP="${LAN_IP:-$(detect_lan_ip)}"
+
 SAN="DNS:localhost,DNS:minietcd-1,DNS:minietcd-2,DNS:minietcd-3,IP:127.0.0.1"
+if [ -n "$LAN_IP" ]; then
+    SAN="$SAN,IP:$LAN_IP"
+fi
+if [ -n "${EXTRA_SAN:-}" ]; then
+    SAN="$SAN,$EXTRA_SAN"
+fi
 
 mkdir -p "$CERT_DIR"
 cd "$CERT_DIR"
@@ -50,3 +75,6 @@ chmod 644 ca.crt node1.crt node1.key
 echo "证书已生成到 $PWD："
 echo "  ca.crt / ca.key"
 echo "  node1.crt / node1.key（三个节点共用，仅用于测试）"
+if [ -n "$LAN_IP" ]; then
+    echo "局域网访问地址：$LAN_IP（已写入证书 SAN）"
+fi

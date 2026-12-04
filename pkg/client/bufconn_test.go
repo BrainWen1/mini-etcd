@@ -249,6 +249,7 @@ func newTestClient(t *testing.T) (*Client, *fakeServer) {
 
 	c, err := New(
 		[]string{"passthrough:///bufnet"},
+		WithInsecure(), // bufconn 是进程内内存连接，不经过网络
 		WithDialOptions(grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 			return lis.DialContext(ctx)
 		})),

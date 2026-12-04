@@ -3,9 +3,11 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"sync"
 	"time"
 
@@ -29,7 +31,8 @@ type Option func(*options) error
 
 // options 是 New 内部使用的配置集合。
 type options struct {
-	transportCreds credentials.TransportCredentials // 为 nil 时使用默认的明文连接
+	transportCreds credentials.TransportCredentials // 为 nil 时必须显式设置 insecure
+	insecure       bool                             // 是否显式启用了明文连接
 	dialOptions    []grpc.DialOption                // grpc.DialOption 列表，按顺序依次应用
 	callTimeout    time.Duration                    // 单次一元 RPC 的默认超时时间，0 表示不设置
 	maxAttempts    int                              // 一次 SDK 调用最多尝试多少个节点，0 表示尝试所有节点
@@ -39,8 +42,8 @@ type options struct {
 // WithTransportCredentials 设置传输层安全凭据，例如 credentials.NewTLS(cfg)
 // 或自定义的 mTLS 实现。
 //
-// 不设置时使用明文连接（insecure），只适合本地开发或受信网络；
-// 生产环境应显式传入 TLS 凭据。
+// 不设置时必须显式调用 WithInsecure 才能使用明文连接；
+// 推荐直接用 WithMTLS 连接 mini-etcd 服务端。
 func WithTransportCredentials(creds credentials.TransportCredentials) Option {
 	return func(o *options) error {
 		if creds == nil {
@@ -58,6 +61,57 @@ func WithTLSConfig(cfg *tls.Config) Option {
 			return errors.New("tls config must not be nil")
 		}
 		o.transportCreds = credentials.NewTLS(cfg)
+		return nil
+	}
+}
+
+// WithMTLS 从 PEM 文件加载客户端证书、私钥和 CA，建立双向 TLS 连接。
+//
+// 这是连接 mini-etcd 服务端的推荐方式：服务端默认要求客户端证书，
+// 明文连接会在首次 RPC 时握手失败。测试证书由 generate_certs.sh 生成。
+//
+// 证书 SAN 必须覆盖实际拨号使用的主机名或 IP。用局域网 IP 直连另一台
+// 机器时，证书里要有该 IP，否则会得到
+// "x509: certificate is valid for ..., not <ip>"。
+func WithMTLS(certFile, keyFile, caFile string) Option {
+	return func(o *options) error {
+		if certFile == "" || keyFile == "" || caFile == "" {
+			return errors.New("mtls: certFile, keyFile and caFile are all required")
+		}
+
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return fmt.Errorf("mtls: load client certificate: %w", err)
+		}
+		caPEM, err := os.ReadFile(caFile)
+		if err != nil {
+			return fmt.Errorf("mtls: read CA file: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return fmt.Errorf("mtls: no PEM certificate found in %s", caFile)
+		}
+
+		o.transportCreds = credentials.NewTLS(&tls.Config{
+			Certificates: []tls.Certificate{cert},
+			RootCAs:      pool,
+			// ServerName 留空：gRPC 会自动使用拨号 target 的 host 作为
+			// 校验名，这样 127.0.0.1、minietcd-1、局域网 IP 都按各自的
+			// 拨号地址核对 SAN，不需要调用方手工填写。
+			MinVersion: tls.VersionTLS12,
+		})
+		return nil
+	}
+}
+
+// WithInsecure 显式启用明文连接。
+//
+// New 默认要求 TLS：没有配置任何凭据时会直接返回错误，避免把客户端
+// 悄悄连到明文端口上。只有本地调试、bufconn 测试或完全受信的网络才
+// 应该使用本选项。
+func WithInsecure() Option {
+	return func(o *options) error {
+		o.insecure = true
 		return nil
 	}
 }
@@ -222,8 +276,8 @@ type Client struct {
 // 地址格式遵循 gRPC 的 target 语法（例如 "127.0.0.1:2379"）。这里只创建
 // ClientConn，不会真正建立 TCP 连接；首次 RPC 时才惰性连接。
 //
-// 默认使用明文连接（insecure），适合本地开发和受信网络；生产环境请通过
-// WithTLSConfig 或 WithTransportCredentials 显式配置 TLS。
+// 默认要求 TLS：没有通过 WithMTLS、WithTLSConfig 或 WithTransportCredentials
+// 提供凭据时返回错误，避免误连明文服务；确实需要明文时用 WithInsecure 显式声明。
 func New(addrs []string, opts ...Option) (*Client, error) {
 	// 空地址列表会让后面所有 nextXxxClient 的 c.kvClients[c.rrIndex]
 	// 直接下标越界 panic，必须在入口拦住。
@@ -245,13 +299,20 @@ func New(addrs []string, opts ...Option) (*Client, error) {
 		}
 	}
 
+	if cfg.insecure && cfg.transportCreds != nil {
+		return nil, errors.New("client: WithInsecure cannot be combined with TLS credentials")
+	}
+
 	// 组装 DialOption。顺序很重要：SDK 的默认值在前，用户通过
 	// WithDialOptions 传入的选项在后，用户可以覆盖默认行为。
 	dialOptions := make([]grpc.DialOption, 0, len(cfg.dialOptions)+2)
-	if cfg.transportCreds != nil {
+	switch {
+	case cfg.transportCreds != nil:
 		dialOptions = append(dialOptions, grpc.WithTransportCredentials(cfg.transportCreds))
-	} else {
+	case cfg.insecure:
 		dialOptions = append(dialOptions, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	default:
+		return nil, errors.New("client: TLS credentials are required: use WithMTLS, WithTLSConfig or WithTransportCredentials; use WithInsecure only for trusted plaintext networks")
 	}
 	if cfg.callTimeout > 0 {
 		// 用 Chain 而不是 WithUnaryInterceptor，避免覆盖用户传入的拦截器。
