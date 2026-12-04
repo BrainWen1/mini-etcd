@@ -21,6 +21,17 @@ for cmd in go grpcurl jq; do
     fi
 done
 
+# 服务端默认启用 mTLS，所有 grpcurl 调用都必须带客户端证书。
+# 证书由 generate_certs.sh 生成，不随仓库提交。
+CERT_DIR="./certs"
+for f in ca.crt node1.crt node1.key; do
+    if [ ! -f "$CERT_DIR/$f" ]; then
+        echo -e "${RED}❌ 缺少证书 $CERT_DIR/$f，请先运行 ./generate_certs.sh${NC}"
+        exit 1
+    fi
+done
+GRPCURL_TLS=(-cacert "$CERT_DIR/ca.crt" -cert "$CERT_DIR/node1.crt" -key "$CERT_DIR/node1.key")
+
 # 获取 Leader 的 gRPC 端口。
 #
 # 所有写请求都会由 Follower 自动转发给 Leader，因此"能写成功"并不能区分谁是
@@ -29,7 +40,7 @@ done
 # Unavailable，于是只有真正的 Leader 返回成功。
 get_leader_port() {
     for port in 10001 10002 10003 10004 10005; do
-        if grpcurl -plaintext -max-time 2 \
+        if grpcurl "${GRPCURL_TLS[@]}" -max-time 2 \
             -H 'x-mini-etcd-forwarded: 1' \
             -d '{"key":"probe","value":"1"}' \
             "127.0.0.1:$port" minietcd.v1.KV/Put > /dev/null 2>&1; then
@@ -68,10 +79,10 @@ fi
 echo -e "${GREEN}✅ 集群启动成功，当前 Leader gRPC 端口: $LEADER_PORT${NC}"
 
 echo -e "${YELLOW}=== 3. 验证基础读写 ===${NC}"
-grpcurl -plaintext \
+grpcurl "${GRPCURL_TLS[@]}" \
     -d '{"key":"init_key","value":"init_val"}' \
     "127.0.0.1:$LEADER_PORT" minietcd.v1.KV/Put > /dev/null
-res=$(grpcurl -plaintext \
+res=$(grpcurl "${GRPCURL_TLS[@]}" \
     -d '{"key":"init_key"}' \
     "127.0.0.1:$LEADER_PORT" minietcd.v1.KV/Get | jq -r '.kv.value')
 if [ "$res" = "init_val" ]; then
@@ -93,7 +104,7 @@ sleep 1
 
 # 4.2 将节点 4 加入集群
 echo "向 Leader 发送添加节点 4 的请求..."
-grpcurl -plaintext \
+grpcurl "${GRPCURL_TLS[@]}" \
     -d '{"id":4, "raft_addr":"127.0.0.1:8004", "grpc_addr":"127.0.0.1:10004"}' \
     "127.0.0.1:$LEADER_PORT" minietcd.v1.Cluster/MemberAdd > /dev/null
 sleep 2
@@ -101,7 +112,7 @@ sleep 2
 # 4.3 写 200 条数据逼迫日志压缩（假设阈值为 10）
 echo "向集群写入 200 条数据触发压缩..."
 for i in {1..200}; do
-    grpcurl -plaintext \
+    grpcurl "${GRPCURL_TLS[@]}" \
         -d "{\"key\":\"batch_key\", \"value\":\"$i\"}" \
         "127.0.0.1:$LEADER_PORT" minietcd.v1.KV/Put > /dev/null
 done
@@ -120,14 +131,14 @@ echo "启动并添加节点 5..."
 > $LOG_DIR/node5.log 2>&1 &
 NODE5_PID=$!
 sleep 1
-grpcurl -plaintext \
+grpcurl "${GRPCURL_TLS[@]}" \
     -d '{"id":5, "raft_addr":"127.0.0.1:8005", "grpc_addr":"127.0.0.1:10005"}' \
     "127.0.0.1:$LEADER_PORT" minietcd.v1.Cluster/MemberAdd > /dev/null
 sleep 2
 
 # 写一条只有节点 5 参与共识的数据
 echo "写入 post_node4_crash_key..."
-grpcurl -plaintext \
+grpcurl "${GRPCURL_TLS[@]}" \
     -d '{"key":"post_node4_crash", "value":"success"}' \
     "127.0.0.1:$LEADER_PORT" minietcd.v1.KV/Put > /dev/null
 sleep 1
@@ -141,7 +152,7 @@ sleep 4
 # 4.7 验证节点 4 是否追平了数据
 # Get 走 ReadIndex + 本地状态机，Follower 也会等待追平到 Leader 的已提交位置。
 echo "验证节点 4 是否追平数据..."
-res=$(grpcurl -plaintext \
+res=$(grpcurl "${GRPCURL_TLS[@]}" \
     -d '{"key":"post_node4_crash"}' \
     127.0.0.1:10004 minietcd.v1.KV/Get | jq -r '.kv.value')
 if [ "$res" = "success" ]; then
@@ -155,7 +166,7 @@ fi
 
 echo -e "${YELLOW}=== 5. 动态缩容：移除节点 5 ===${NC}"
 echo "移除节点 5..."
-grpcurl -plaintext \
+grpcurl "${GRPCURL_TLS[@]}" \
     -d '{"id":5}' \
     "127.0.0.1:$LEADER_PORT" minietcd.v1.Cluster/MemberRemove > /dev/null
 sleep 2

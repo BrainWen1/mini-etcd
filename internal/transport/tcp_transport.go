@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -60,12 +61,19 @@ type TCPTransport struct {
 	failedTime map[uint64]time.Time // 记录连接失败的时间，用于重试连接
 	closed     bool                 // 是否已经关闭
 	closeOnce  sync.Once            // 保证 Close 幂等
+
+	tlsConfig *tls.Config // TLS 配置，支持双向认证（mTLS）
 }
 
 // NewTCPTransport 创建 TCPTransport 并立即完成端口监听。
 // 监听失败会返回错误，而不是在后台 goroutine 里 log.Fatalf：
 // 调用方需要明确知道节点是否真的开始监听，否则会误以为节点已就绪。
 func NewTCPTransport(cfg config.Config) (*TCPTransport, error) {
+	tlsConfig, err := config.LoadTLSConfig(cfg.CertFile, cfg.KeyFile, cfg.CAFile)
+	if err != nil {
+		return nil, fmt.Errorf("load TLS config: %w", err)
+	}
+
 	t := &TCPTransport{
 		id:         cfg.ID,
 		peers:      cfg.Peers,
@@ -73,10 +81,17 @@ func NewTCPTransport(cfg config.Config) (*TCPTransport, error) {
 		done:       make(chan struct{}),
 		conns:      make(map[uint64]*peerConn),
 		failedTime: make(map[uint64]time.Time),
+		tlsConfig:  tlsConfig,
 	}
 
 	// 先启动 TCP 监听器，再启动一个 goroutine 接受连接请求，确保 NewTCPTransport 返回时节点已经在监听端口。
-	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	// 未配置证书时（tlsConfig == nil）退化为明文监听，便于单元测试。
+	var ln net.Listener
+	if tlsConfig != nil {
+		ln, err = tls.Listen("tcp", cfg.ListenAddr, tlsConfig)
+	} else {
+		ln, err = net.Listen("tcp", cfg.ListenAddr)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
 	}
@@ -352,8 +367,14 @@ func (t *TCPTransport) dialIfNeeded(pc *peerConn) net.Conn {
 		return nil
 	}
 
-	// 真正建立 TCP 连接
-	conn, err := net.DialTimeout("tcp", addr, dialTimeout)
+	// 真正建立 TCP 连接；配置了证书时走 TLS 双向认证
+	var conn net.Conn
+	var err error
+	if t.tlsConfig != nil {
+		conn, err = tls.DialWithDialer(&net.Dialer{Timeout: dialTimeout}, "tcp", addr, t.tlsConfig)
+	} else {
+		conn, err = net.DialTimeout("tcp", addr, dialTimeout)
+	}
 	if err != nil {
 		t.recordFailure(pc.id) // 记录失败时间
 		log.Printf("failed to connect to node %d (%s): %v", pc.id, addr, err)

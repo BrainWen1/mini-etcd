@@ -2,3 +2,12 @@
 *.snap
 *.db
 *.json
+*.wal
+
+# TLS 测试证书由 generate_certs.sh 生成，不提交私钥
+certs/
+
+*.crt
+*.srl
+*.key
+*.csr

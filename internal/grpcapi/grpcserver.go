@@ -25,12 +25,14 @@ import (
 	"go.etcd.io/etcd/raft/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
 
 	etcdpb "mini-etcd/api/proto"
+	"mini-etcd/internal/config"
 	"mini-etcd/internal/mvcc"
 	"mini-etcd/internal/server"
 	"mini-etcd/internal/types"
@@ -64,7 +66,17 @@ func NewGRPCServer(srv *server.Server) *GRPCServer {
 		srv:   srv,
 		conns: make(map[string]*grpc.ClientConn),
 	}
-	g.grpc = grpc.NewServer()
+	// 加载 TLS 证书和私钥，创建 gRPC 服务端实例。
+	// 未配置证书时不加 creds，退化为明文服务（仅用于单元测试/本地调试）。
+	tlsConfig, err := config.LoadTLSConfig(srv.Cfg.CertFile, srv.Cfg.KeyFile, srv.Cfg.CAFile)
+	if err != nil {
+		log.Fatalf("failed to load TLS config: %v", err)
+	}
+	var opts []grpc.ServerOption
+	if tlsConfig != nil {
+		opts = append(opts, grpc.Creds(credentials.NewTLS(tlsConfig)))
+	}
+	g.grpc = grpc.NewServer(opts...)
 	// 注册四个服务，grpc-go 会自动把方法名映射成 /package.service/method 的 gRPC 路径。
 	etcdpb.RegisterKVServer(g.grpc, g)
 	etcdpb.RegisterWatchServer(g.grpc, g)
@@ -133,8 +145,20 @@ func (g *GRPCServer) leaderConn() (*grpc.ClientConn, error) {
 	if conn, ok := g.conns[addr]; ok {
 		return conn, nil
 	}
-	// 集群内部通信，当前不启用 TLS。生产环境应在这里配置 mTLS。
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+
+	// 用本节点自己的证书作为客户端证书访问 Leader，不能写死某个节点的证书文件。
+	tlsCfg, err := config.LoadTLSConfig(g.srv.Cfg.CertFile, g.srv.Cfg.KeyFile, g.srv.Cfg.CAFile)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "load TLS config: %v", err)
+	}
+	var dialOpts []grpc.DialOption
+	if tlsCfg != nil {
+		// 集群内部通信使用 mTLS，客户端必须携带证书才能连接到服务端。
+		dialOpts = append(dialOpts, grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)))
+	} else {
+		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	}
+	conn, err := grpc.NewClient(addr, dialOpts...)
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "dial leader %s: %v", addr, err)
 	}

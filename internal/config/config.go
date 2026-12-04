@@ -1,7 +1,10 @@
 package config
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
+	"os"
 	"time"
 )
 
@@ -21,6 +24,10 @@ type Config struct {
 	GRPCPort   string // gRPC API 监听的端口
 
 	Join bool
+
+	CertFile string // TLS 证书文件路径
+	KeyFile  string // TLS 私钥文件路径
+	CAFile   string // TLS CA 文件路径
 }
 
 func Default(id uint64, peers map[uint64]string, grpcPeers map[uint64]string) Config {
@@ -35,5 +42,49 @@ func Default(id uint64, peers map[uint64]string, grpcPeers map[uint64]string) Co
 		WALPath:      fmt.Sprintf("./data/wal/%d/", id),
 		SnapshotPath: fmt.Sprintf("./data/snap/%d/", id),
 		BackendPath:  fmt.Sprintf("./data/backend/%d/", id),
+
+		// 三个初始节点的证书和密钥都相同，便于测试
+		// 实际部署时应为每个节点生成不同的证书
+		CertFile: "./certs/node1.crt",
+		KeyFile:  "./certs/node1.key",
+		CAFile:   "./certs/ca.crt",
 	}
+}
+
+// LoadTLSConfig 加载 TLS 配置，支持双向认证（mTLS）。
+// 三个路径都为空时返回 (nil, nil)，表示不启用 TLS（单元测试和本地调试用）；
+// 只设置其中一部分则视为配置错误，避免静默退化成明文连接。
+func LoadTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
+	if certFile == "" && keyFile == "" && caFile == "" {
+		return nil, nil
+	}
+	if certFile == "" || keyFile == "" || caFile == "" {
+		return nil, fmt.Errorf("cert file, key file and CA file must be set together")
+	}
+
+	// 1. 加载自己的证书和私钥
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load key pair (%s, %s): %w", certFile, keyFile, err)
+	}
+
+	// 2. 加载 CA 根证书（用来验证对方的证书）
+	caCert, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("read CA file %s: %w", caFile, err)
+	}
+	caCertPool := x509.NewCertPool()
+	if !caCertPool.AppendCertsFromPEM(caCert) {
+		return nil, fmt.Errorf("no valid PEM certificate in %s", caFile)
+	}
+
+	// 3. 构造 TLS 配置，开启双向认证（mTLS）
+	config := &tls.Config{
+		Certificates: []tls.Certificate{cert},        // 出示自己的证书
+		RootCAs:      caCertPool,                     // 作为客户端时验证服务端证书
+		ClientCAs:    caCertPool,                     // 作为服务端时验证客户端证书（Go 不会回退到 RootCAs）
+		ClientAuth:   tls.RequireAndVerifyClientCert, // 强制要求验证客户端证书
+		MinVersion:   tls.VersionTLS12,               // 禁用已不安全的旧版 TLS
+	}
+	return config, nil
 }

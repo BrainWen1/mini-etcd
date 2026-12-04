@@ -57,6 +57,8 @@ jobs:
             - 'Makefile'
             - 'docker-compose*.yml'
             - 'prometheus/**'
+            - 'generate_certs.sh'
+            - 'scripts/**'
             - 'test.sh'
             - 'test_lock.sh'
 
@@ -111,7 +113,13 @@ jobs:
       # -race 开启数据竞争检测，-count=1 确保不走缓存真实跑一遍
       run: go test -race -count=1 ./...
 
-    # 9. 安装端到端测试依赖（同样固定版本）
+    # 9. 生成 mTLS 测试证书。证书不入库（见 .gitignore），
+    #    Dockerfile 和端到端脚本都依赖 ./certs 下的文件
+    - name: Generate TLS certificates
+      if: steps.filter.outputs.code == 'true'
+      run: bash generate_certs.sh
+
+    # 10. 安装端到端测试依赖（同样固定版本）
     - name: Install E2E dependencies
       if: steps.filter.outputs.code == 'true'
       run: |
@@ -119,12 +127,12 @@ jobs:
         go install github.com/fullstorydev/grpcurl/cmd/grpcurl@${{ env.GRPCURL_VERSION }}
         echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
-    # 10. 端到端测试：test.sh 自带编译、三节点集群启动、扩缩容/快照恢复与清理
+    # 11. 端到端测试：test.sh 自带编译、三节点集群启动、扩缩容/快照恢复与清理
     - name: E2E - Cluster Lifecycle (test.sh)
       if: steps.filter.outputs.code == 'true'
       run: ./test.sh
 
-    # 11. 分布式锁测试：test_lock.sh 假定 127.0.0.1:10001 上已有可用集群，
+    # 12. 分布式锁测试：test_lock.sh 假定 127.0.0.1:10001 上已有可用集群，
     #     所以这里先起一套干净的本地三节点集群，并在 step 结束时回收进程
     - name: E2E - Distributed Lock (test_lock.sh)
       if: steps.filter.outputs.code == 'true'
@@ -142,7 +150,8 @@ jobs:
         # 不用固定 sleep：轮询 gRPC 反射接口，确认节点真的开始提供服务
         ready=""
         for _ in $(seq 1 30); do
-          if grpcurl -plaintext -max-time 1 127.0.0.1:10001 list minietcd.v1.KV > /dev/null 2>&1; then
+          if grpcurl -cacert certs/ca.crt -cert certs/node1.crt -key certs/node1.key \
+            -max-time 1 127.0.0.1:10001 list minietcd.v1.KV > /dev/null 2>&1; then
             ready=1
             break
           fi
@@ -184,6 +193,10 @@ jobs:
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
+
+    # 证书不入库，但 Dockerfile 需要把它们打进镜像
+    - name: Generate TLS certificates
+      run: bash generate_certs.sh
 
     # GHCR 要求镜像名全小写，而 GitHub 用户名（如 BrainWen1）可能含大写字母。
     # 直接拼 ${{ github.repository }} 会得到非法引用，推送时被拒绝

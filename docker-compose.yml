@@ -1,7 +1,14 @@
 services:
   # ==================== Mini-Etcd 集群 ====================
+  # 同时声明 image 和 build：`docker compose up --build` 会用本地代码构建并
+  # 打上同一个 tag，否则只会拉取 GHCR 上的旧镜像，改动不会生效。
+  # GOPROXY 默认值可通过环境变量覆盖。
   minietcd-1:
-    image: ghcr.io/brainwen1/mini-etcd:latest # 从我的 GitHub Packages 拉取镜像，避免每次都本地构建
+    image: ghcr.io/brainwen1/mini-etcd:latest
+    build:
+      context: .
+      args:
+        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
     container_name: minietcd-1
     # 作为启动参数传给 Dockerfile 的 ENTRYPOINT (/app/mini-etcd)
     # 注意：-raft-addr 和 -grpc-addr 必须监听 0.0.0.0，且集群通信使用容器名
@@ -19,11 +26,18 @@ services:
       # 必须用命名卷：镜像内进程以 uid 10001 运行，而 Docker 自动创建的
       # 宿主机绑定目录归 root 所有，节点会因无法创建 WAL 目录而启动失败
       - node1-data:/app/data
+      # 挂载宿主机证书，保证容器内服务端和宿主机 grpcurl 用的是同一套 CA。
+      # 否则 CI 构建的镜像里烤进去的是 CI 生成的证书，本地客户端无法通过校验。
+      - ./certs:/app/certs:ro
     networks:
       - minietcd-net
 
   minietcd-2:
     image: ghcr.io/brainwen1/mini-etcd:latest
+    build:
+      context: .
+      args:
+        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
     container_name: minietcd-2
     command: >
       -id 2 
@@ -37,11 +51,16 @@ services:
       - "2114:2114"
     volumes:
       - node2-data:/app/data
+      - ./certs:/app/certs:ro
     networks:
       - minietcd-net
 
   minietcd-3:
     image: ghcr.io/brainwen1/mini-etcd:latest
+    build:
+      context: .
+      args:
+        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
     container_name: minietcd-3
     command: >
       -id 3 
@@ -55,6 +74,7 @@ services:
       - "2115:2115"
     volumes:
       - node3-data:/app/data
+      - ./certs:/app/certs:ro
     networks:
       - minietcd-net
 
@@ -86,6 +106,9 @@ services:
       - GF_SECURITY_ADMIN_PASSWORD=admin
     volumes:
       - grafana-data:/var/lib/grafana
+      # 挂载 Grafana 的配置文件和仪表盘目录
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      - ./grafana/dashboards:/etc/grafana/dashboards
     ports:
       - "3000:3000"
     depends_on:

@@ -36,7 +36,7 @@ func main() {
 	// -grpc-addr "127.0.0.1:10004" \
 	// -peers "1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.0.0.1:8003,4=127.0.0.1:8004" \
 	// -grpc-peers "1=127.0.0.1:10001,2=127.0.0.1:10002,3=127.0.0.1:10003,4=127.0.0.1:10004"
-	// $grpcurl -plaintext \
+	// $grpcurl -cacert certs/ca.crt -cert certs/node1.crt -key certs/node1.key \
 	//   -d '{"id":4,"raft_addr":"127.0.0.1:8004","grpc_addr":"127.0.0.1:10004"}' \
 	//   127.0.0.1:10001 minietcd.v1.Cluster/MemberAdd
 	raftAddrFlag := flag.String("raft-addr", "", "Raft listen address of this node, e.g. 127.0.0.1:8004")

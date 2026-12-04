@@ -15,9 +15,20 @@ for cmd in grpcurl jq; do
     fi
 done
 
+# 服务端默认启用 mTLS，所有 grpcurl 调用都必须带客户端证书。
+# 证书由 generate_certs.sh 生成，不随仓库提交。
+CERT_DIR="./certs"
+for f in ca.crt node1.crt node1.key; do
+    if [ ! -f "$CERT_DIR/$f" ]; then
+        echo "❌ 缺少证书 $CERT_DIR/$f，请先运行 ./generate_certs.sh"
+        exit 1
+    fi
+done
+GRPCURL_TLS=(-cacert "$CERT_DIR/ca.crt" -cert "$CERT_DIR/node1.crt" -key "$CERT_DIR/node1.key")
+
 # 预检：用反射列一下服务，确认节点在监听（Get 不存在的 key 会返回 NotFound，
 # 不能只看 grpcurl 的退出码判断连通性）。
-if ! grpcurl -plaintext -max-time 3 \
+if ! grpcurl "${GRPCURL_TLS[@]}" -max-time 3 \
     "$URL" list minietcd.v1.KV > /dev/null 2>&1; then
     echo "❌ 无法连接 $URL，请先启动 mini-etcd 集群"
     exit 1
@@ -30,7 +41,7 @@ fi
 # 所以这里把 grpcurl 放到后台写临时文件，轮询到 DELETE 事件后显式 kill。
 wait_for_release() {
     local out="$WATCH_DIR/watch_$1.out"
-    grpcurl -plaintext -d "{\"key\":\"$LOCK_KEY\"}" \
+    grpcurl "${GRPCURL_TLS[@]}" -d "{\"key\":\"$LOCK_KEY\"}" \
         "$URL" minietcd.v1.Watch/Watch > "$out" 2>&1 &
     local pid=$!
     local deadline=$((SECONDS + WATCH_TIMEOUT))
@@ -52,7 +63,7 @@ acquire_lock() {
 
     while true; do
         # 1. 申请临时租约
-        LEASE_ID=$(grpcurl -plaintext \
+        LEASE_ID=$(grpcurl "${GRPCURL_TLS[@]}" \
             -d '{"ttl": 5}' \
             "$URL" minietcd.v1.Lease/LeaseGrant 2>/dev/null | jq -r '.leaseId // empty')
         if [ -z "$LEASE_ID" ]; then
@@ -72,7 +83,7 @@ acquire_lock() {
                 compares: [{key: $key, op: "COMPARE_OP_EQUAL", value: ""}],
                 success: [{op: "OPERATION_TYPE_PUT", key: $key, value: $value, leaseId: $lease}]
             }')
-        RESULT=$(grpcurl -plaintext -d "$TXN_BODY" "$URL" minietcd.v1.KV/Txn 2>/dev/null)
+        RESULT=$(grpcurl "${GRPCURL_TLS[@]}" -d "$TXN_BODY" "$URL" minietcd.v1.KV/Txn 2>/dev/null)
 
         # 3. 判断结果：RPC 成功不代表抢到锁，必须检查 succeeded 字段
         if echo "$RESULT" | jq -e '.succeeded == true' > /dev/null 2>&1; then
@@ -80,10 +91,10 @@ acquire_lock() {
             sleep 2 # 模拟业务处理
 
             echo "🔓 [客户端 $CLIENT_ID] 释放锁..."
-            grpcurl -plaintext -d "{\"key\":\"$LOCK_KEY\"}" \
+            grpcurl "${GRPCURL_TLS[@]}" -d "{\"key\":\"$LOCK_KEY\"}" \
                 "$URL" minietcd.v1.KV/Delete > /dev/null
             # 加上撤销租约，防止孤立的租约过期
-            grpcurl -plaintext -d "{\"leaseId\":\"$LEASE_ID\"}" \
+            grpcurl "${GRPCURL_TLS[@]}" -d "{\"leaseId\":\"$LEASE_ID\"}" \
                 "$URL" minietcd.v1.Lease/LeaseRevoke > /dev/null
             break # 业务做完了，退出循环
         else
