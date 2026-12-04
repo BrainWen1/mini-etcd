@@ -209,17 +209,27 @@ func assertForceSyncBeforeTruncate(t *testing.T, before, atForceSync, after []st
 	}
 }
 
+// loopTestSegmentSize 是测试用的小分段大小，保证少量日志也能切成多个 .wal 文件。
+const loopTestSegmentSize int64 = 1024
+
 // prefilledWAL 打开一个小分段的 WAL，并预先写入 1..total 条日志。
+//
+// 日志按批写入而不是一条一次：本地快照测试要写 snapshotThreshold+ 条日志，
+// 一条一次 Save 就是一万多次 fsync，单元测试会拖到十几秒。批大小与 total 挂钩，
+// 让 record 远大于分段大小，从而每批天然落成一个独立分段（约 64 个），
+// 与 snapshotThreshold 的具体取值无关。
 func prefilledWAL(t *testing.T, walDir, snapDir string, total uint64) *storage.WAL {
 	t.Helper()
-	w, err := storage.OpenWALWithSegmentSize(walDir, snapDir, 1024)
+	w, err := storage.OpenWALWithSegmentSize(walDir, snapDir, loopTestSegmentSize)
 	if err != nil {
 		t.Fatalf("OpenWAL: %v", err)
 	}
-	for _, e := range loopTestEntries(1, total) {
-		// Term 非空保证每条都落盘；Commit 留空，避免和后面 Ready 的 Commit 冲突
-		if err := w.Save(raftpb.HardState{Term: 1}, []raftpb.Entry{e}); err != nil {
-			t.Fatalf("Save(index=%d): %v", e.Index, err)
+	batch := max(total/64, 1)
+	for from := uint64(1); from <= total; from += batch {
+		to := min(from+batch-1, total)
+		// Term 非空保证每批都落盘；Commit 留空，避免和后面 Ready 的 Commit 冲突
+		if err := w.Save(raftpb.HardState{Term: 1}, loopTestEntries(from, to)); err != nil {
+			t.Fatalf("Save(index=%d..%d): %v", from, to, err)
 		}
 	}
 	return w
@@ -228,8 +238,10 @@ func prefilledWAL(t *testing.T, walDir, snapDir string, total uint64) *storage.W
 // TestRunTruncatesWALAfterLocalSnapshot 覆盖第二个触发点：
 // 本地应用日志达到 snapshotThreshold 后生成快照，并 Truncate(lastAppliedIndex)。
 func TestRunTruncatesWALAfterLocalSnapshot(t *testing.T) {
-	const total = 40
-	const snapshotAt = 30 // 1..30 已应用，31..40 尚未提交
+	// 阈值触发条件写成对常量的表达式：1..snapshotAt 已应用，snapshotAt+1..total 尚未提交。
+	// 直接写死 30 会在 snapshotThreshold 调大后失效（30-0 < 10000，快照分支根本不触发）。
+	const snapshotAt = snapshotThreshold
+	const total = snapshotAt + 10
 
 	walDir, snapDir := t.TempDir(), t.TempDir()
 	w := prefilledWAL(t, walDir, snapDir, total)
@@ -250,7 +262,7 @@ func TestRunTruncatesWALAfterLocalSnapshot(t *testing.T) {
 		close(done)
 	}()
 
-	// 应用 1..30：lastSnapshotIndex=0，30-0 >= snapshotThreshold(10)，必然触发快照。
+	// 应用 1..snapshotAt：lastSnapshotIndex=0，snapshotAt-0 >= snapshotThreshold，必然触发快照。
 	sn.ready <- raft.Ready{
 		HardState:        raftpb.HardState{Term: 1, Commit: snapshotAt},
 		CommittedEntries: loopTestEntries(1, snapshotAt),
@@ -272,8 +284,8 @@ func TestRunTruncatesWALAfterLocalSnapshot(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// 重启：快照索引 30 已落盘，30 之前的 WAL 分段被删除，31..40 必须还能恢复。
-	w2, err := storage.OpenWALWithSegmentSize(walDir, snapDir, 1024)
+	// 重启：快照索引 snapshotAt 已落盘，之前的 WAL 分段被删除，之后的日志必须还能恢复。
+	w2, err := storage.OpenWALWithSegmentSize(walDir, snapDir, loopTestSegmentSize)
 	if err != nil {
 		t.Fatalf("重启 OpenWAL: %v", err)
 	}
@@ -360,7 +372,7 @@ func TestRunTruncatesWALAfterReceivedSnapshot(t *testing.T) {
 	}
 
 	// 重启验证：快照文件 + 保留下来的 WAL 分段能正常拼出完整日志。
-	w2, err := storage.OpenWALWithSegmentSize(walDir, snapDir, 1024)
+	w2, err := storage.OpenWALWithSegmentSize(walDir, snapDir, loopTestSegmentSize)
 	if err != nil {
 		t.Fatalf("重启 OpenWAL: %v", err)
 	}
