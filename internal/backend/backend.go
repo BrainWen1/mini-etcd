@@ -29,7 +29,7 @@ const (
 	RevisionKey        = "revision"        // 存储全局 revision 的键名
 
 	syncTimeInterval   = 500 * time.Millisecond // 定期同步状态机到磁盘的时间间隔
-	syncBytesThreshold = 8 * 1024 * 1024        // 脏数据量超过 8MB 时强制同步状态机到磁盘
+	syncBytesThreshold = 32 * 1024 * 1024       // 脏数据量超过 32MB 时强制同步状态机到磁盘
 )
 
 // GetKeyWithRevision 生成带 revision 的 key，用于存储在 DataBucket 中

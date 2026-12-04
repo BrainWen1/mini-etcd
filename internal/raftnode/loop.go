@@ -14,9 +14,9 @@ import (
 
 const (
 	// 触发快照的阈值：距离上一次快照超过 snapshotThreshold 条日志就触发快照
-	snapshotThreshold = 10
+	snapshotThreshold = 10000
 	// MemoryStorage 压缩时保留的最近日志条数：不要全删，防止 Raft 追赶日志时越界
-	compactRetainCount = 100
+	compactRetainCount = 1000
 )
 
 // truncateWALAfterSnapshot 删除完全被快照覆盖的 WAL 分段。
