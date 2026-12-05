@@ -307,7 +307,7 @@ func TestConfChangesReplayAfterRestart(t *testing.T) {
 	// 选举多数派和消息发送真正使用的配置。
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		voters := rn2.Status().Config.Voters.IDs()
+		voters := rn2.Node.Status().Config.Voters.IDs()
 		if _, ok := voters[4]; ok {
 			break
 		}

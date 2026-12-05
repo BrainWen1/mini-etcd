@@ -868,13 +868,17 @@ ID 只在本文档内唯一；后续测试用例、issue、报告都应引用 ID
 
 ### 11.2 当前缺口
 
-如果要做“黑盒 + 真实进程”的测试，目前缺三样：
+如果要做“黑盒 + 真实进程”的测试，目前还需要：
 
-1. **节点状态查询**：Leader、term、commit/applied、consistentIndex、last log index、snapshot index。
-2. **状态导出**：KV 最新值、revision、租约、成员表、幂等表摘要。
-3. **日志摘要**：按 index 范围导出 `(index, term, hash(data))`。
+1. **日志摘要**：按 index 范围导出 `(index, term, hash(data))`。
+2. **完整状态导出**：幂等表的 key 集合与 LRU 顺序尚未纳入摘要（P1-6）。
 
-建议加一个**只在测试/本地启用**的诊断接口（build tag、独立端口或 localhost-only），不要暴露到生产 gRPC API。示意：
+已补齐（不通过生产 gRPC 暴露，仅供测试/诊断直接调用）：
+
+- **节点状态查询**：`RaftNode.Status()` 返回 Leader、term、commit/applied、consistentIndex、last log index、snapshot index 和成员表（[status.go](../internal/raftnode/status.go)）。
+- **逻辑状态摘要**：`Applier.StateDigest()` / `MVCC.StateDigest()` 对 KV 最新值、revision、租约、成员表做确定性哈希（[digest.go](../internal/mvcc/digest.go)）。
+
+如果未来需要跨进程观测，建议加一个**只在测试/本地启用**的诊断接口（build tag、独立端口或 localhost-only），不要暴露到生产 gRPC API。示意：
 
 ```go
 type NodeStatus struct {

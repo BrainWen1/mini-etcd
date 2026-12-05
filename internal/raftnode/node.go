@@ -70,7 +70,10 @@ type RaftNode struct {
 	trans   Transport
 	applier Applier
 
-	lastSnapshotIndex uint64           // 记录上一次快照的索引
+	// lastSnapshotIndex 记录上一次快照的索引。
+	// 用 atomic 而不是普通字段：Status() 会从测试/诊断协程并发读取它，
+	// 而 Run 循环是唯一的写入方。
+	lastSnapshotIndex atomic.Uint64
 	confState         raftpb.ConfState // 记录当前集群的配置状态
 
 	leaderID uint64       // 当前节点认为的 Leader ID
@@ -82,7 +85,9 @@ type RaftNode struct {
 	readBatches  map[string]*readIndexBatch // 已提交给 Raft、等待 ReadState 或追平的批次
 	readIndexMu  sync.Mutex                 // 保护 readBatches
 	readSeq      atomic.Uint64              // 生成 RequestCtx 中的进程内序号
-	appliedIndex uint64                     // 状态机当前已应用的最高日志索引
+	// appliedIndex 是状态机当前已应用的最高日志索引。
+	// 用 atomic 让 Status() 可以在 Run 循环之外安全采样。
+	appliedIndex atomic.Uint64
 
 	nodeID uint64        // 本节点 ID，用于构造集群范围内唯一的 RequestCtx
 	stopc  chan struct{} // Run 退出时关闭，唤醒阻塞中的读请求
@@ -302,27 +307,28 @@ func NewRaftNode(cfg config.Config, storage Storage, trans Transport, applier Ap
 		members[id] = config.Member{ID: id, RaftAddr: raftAddr, GRPCAddr: cfg.GRPCPeers[id]}
 	}
 
-	return &RaftNode{
+	rn := &RaftNode{
 		Node:              node,
 		storage:           storage,
 		trans:             trans,
 		applier:           applier,
-		lastSnapshotIndex: snap.Metadata.Index,
 		confState:         confState, // 使用从 Storage 中读取的 ConfState 初始化
 		leaderID:          0,         // 初始化为 0，表示尚未确定 Leader
 		nodeID:            cfg.ID,
 		readRequests:      make(chan *readIndexRequest, 64),
 		readBatches:       make(map[string]*readIndexBatch),
 		stopc:             make(chan struct{}),
-		// 重启后状态机已经停在 consistentIndex，这里必须同步初始化：
-		// 否则 appliedIndex 从 0 开始，ReadIndex 会一直判定“未追平”，
-		// 而重启后不会再有 CommittedEntries 来推进它，follower 上的读只能等到超时。
-		appliedIndex: appliedIndex,
-
 		confChangeWaiters: make(map[string][]chan error),
 		removed:           make(chan struct{}),
 		members:           members,
 	}
+	rn.lastSnapshotIndex.Store(snap.Metadata.Index)
+
+	// 重启后状态机已经停在 consistentIndex，这里必须同步初始化：
+	// 否则 appliedIndex 从 0 开始，ReadIndex 会一直判定“未追平”，
+	// 而重启后不会再有 CommittedEntries 来推进它，follower 上的读只能等到超时。
+	rn.appliedIndex.Store(appliedIndex)
+	return rn
 }
 
 // SetMembershipChangeHandler 注入配置变更回调。必须在 Run 之前调用。

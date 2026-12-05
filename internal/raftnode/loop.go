@@ -106,12 +106,12 @@ func (rn *RaftNode) Run(stopc <-chan struct{}, tickerInterval time.Duration) { /
 				rn.syncMembershipFromSnapshot(rd.Snapshot.Metadata.ConfState)
 
 				// 更新 RaftNode 的 lastSnapshotIndex 和 confState 字段
-				rn.lastSnapshotIndex = rd.Snapshot.Metadata.Index
+				rn.lastSnapshotIndex.Store(rd.Snapshot.Metadata.Index)
 				rn.confState = rd.Snapshot.Metadata.ConfState
 				// 状态机已经被整体替换到快照索引，appliedIndex 必须同步推进。
 				// 否则落后节点收到快照后 appliedIndex 还停在旧值，而后续不会再有
 				// 快照之前的 CommittedEntries，ReadIndex 就永远判定为“未追平”。
-				rn.appliedIndex = max(rn.appliedIndex, rd.Snapshot.Metadata.Index)
+				rn.appliedIndex.Store(max(rn.appliedIndex.Load(), rd.Snapshot.Metadata.Index))
 
 				// WAL 清理：快照索引之前的日志已经被状态机吸收，没必要再保留。
 				// WAL 会删除所有最大索引小于快照索引的分段；活跃分段和最新 HardState 所在分段始终保留。
@@ -224,8 +224,8 @@ func (rn *RaftNode) Run(stopc <-chan struct{}, tickerInterval time.Duration) { /
 				// 只增不减：重启后会从快照索引开始重放日志，此时状态机的
 				// consistentIndex 可能已经领先本批日志的 lastAppliedIndex，
 				// 直接把 appliedIndex 回退会让 ReadIndex 误判“未追平”。
-				if lastAppliedIndex > rn.appliedIndex {
-					rn.appliedIndex = lastAppliedIndex
+				if lastAppliedIndex > rn.appliedIndex.Load() {
+					rn.appliedIndex.Store(lastAppliedIndex)
 				}
 
 				// 触发快照的两种条件：
@@ -242,8 +242,9 @@ func (rn *RaftNode) Run(stopc <-chan struct{}, tickerInterval time.Duration) { /
 				// 此时同一批 Ready 里的普通日志已经应用，consistentIndex 已推进到
 				// lastAppliedIndex，快照的数据和索引是一致的。在逐条处理配置变更时
 				// 打快照会用到“更旧的数据 + 更新的索引”，发给 follower 会丢日志。
-				if lastAppliedIndex > rn.lastSnapshotIndex &&
-					(membershipChanged || lastAppliedIndex-rn.lastSnapshotIndex >= snapshotThreshold) {
+				snapshotIndex := rn.lastSnapshotIndex.Load()
+				if lastAppliedIndex > snapshotIndex &&
+					(membershipChanged || lastAppliedIndex-snapshotIndex >= snapshotThreshold) {
 					if membershipChanged {
 						log.Printf(">>> 配置变更后立即刷新快照, applied index: %d", lastAppliedIndex)
 					} else {
@@ -267,7 +268,7 @@ func (rn *RaftNode) Run(stopc <-chan struct{}, tickerInterval time.Duration) { /
 								log.Printf("failed to save raft snapshot to disk: %v", err)
 							} else {
 								log.Printf(">>> 快照落盘成功, index: %d", lastAppliedIndex)
-								rn.lastSnapshotIndex = lastAppliedIndex
+								rn.lastSnapshotIndex.Store(lastAppliedIndex)
 
 								// d. 强制同步状态机到磁盘，确保快照数据落盘后再清理 WAL。
 								// backend 开启了 bbolt 的 NoSync，提交只把脏页写进文件、不做 fsync；
@@ -289,9 +290,9 @@ func (rn *RaftNode) Run(stopc <-chan struct{}, tickerInterval time.Duration) { /
 								}
 
 								// f. 通知 WAL 清理旧的日志文件，防止磁盘占满
-								// 这里的 rn.lastSnapshotIndex 就是刚落盘的快照索引：所有最大索引
+								// 这里的快照索引就是刚落盘的那个：所有最大索引
 								// 小于它的分段都已被状态机的快照吸收。活跃分段和最新 HardState 所在分段始终保留。
-								rn.truncateWALAfterSnapshot(rn.lastSnapshotIndex)
+								rn.truncateWALAfterSnapshot(lastAppliedIndex)
 							}
 						}
 					}
@@ -303,6 +304,7 @@ func (rn *RaftNode) Run(stopc <-chan struct{}, tickerInterval time.Duration) { /
 			// 的提交索引，只有本地状态机追平它，此时读到的数据才满足线性一致性。
 			// ReadState 只会属于本节点自己发起的读请求（其它节点的读由 Leader 直接回包）。
 			rn.readIndexMu.Lock()
+			appliedIndex := rn.appliedIndex.Load()
 			for _, rs := range rd.ReadStates {
 				// RequestCtx 由 ReadIndexKey 生成，长度固定；做个防御性校验，避免脏数据 panic
 				if len(rs.RequestCtx) != readIndexKeyLen {
@@ -319,17 +321,17 @@ func (rn *RaftNode) Run(stopc <-chan struct{}, tickerInterval time.Duration) { /
 					batch.target = rs.Index  // 记录本次 ReadIndex 返回的索引
 					close(batch.responded)   // 通知 readIndexLoop 可以收集下一批了
 				}
-				if rn.appliedIndex >= batch.target {
+				if appliedIndex >= batch.target {
 					// 已经追平，放行批次里的所有读请求
 					rn.resolveReadIndexLocked(string(rs.RequestCtx))
 				} else {
 					log.Printf(">>> ReadIndex 未追平, 请求数: %d, applied index: %d, read index: %d",
-						batch.count, rn.appliedIndex, batch.target)
+						batch.count, appliedIndex, batch.target)
 				}
 			}
 			// 本轮应用可能刚好让之前挂起的批次追平
 			for key, batch := range rn.readBatches {
-				if batch.respondedOK && rn.appliedIndex >= batch.target {
+				if batch.respondedOK && appliedIndex >= batch.target {
 					rn.resolveReadIndexLocked(key)
 				}
 			}
