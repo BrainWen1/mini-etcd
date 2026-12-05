@@ -176,6 +176,41 @@ jobs:
           node*.log
         if-no-files-found: ignore
 
+  # 故障注入与一致性测试。
+  #
+  # 单独成 job 而不是塞进 build-and-test：
+  #   - 它只依赖 Go 工具链，不需要 protoc、TLS 证书和 E2E 依赖，可以并行跑；
+  #   - 5 分钟超时给故障场景一个明确预算，变慢会直接暴露；
+  #   - 失败时上传 test_logs/fault-artifacts，PR 页面就能拿到 status.json、
+  #     events.log 和节点数据目录，照着 meta.json 里的 seed 重跑。
+  fault-consistency:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: 'go.mod'
+        cache: true
+
+    # 固定 seed=12345（Makefile 默认值），结果与 docs/testing-report.md 可比。
+    - name: Run fault-injection tests
+      run: make test-fault
+
+    # actions/upload-artifact 默认在 job 失败时也会执行到这里；
+    # 这里显式限定 failure()，成功用例不产生无用 artifact。
+    - name: Upload fault artifacts
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: fault-artifacts
+        path: test_logs/fault-artifacts
+        if-no-files-found: ignore
+
   # 构建 Docker 镜像：PR 只构建（验证 Dockerfile 没写坏），push 到 main 才推送
   docker-image:
     needs: build-and-test # 依赖指定的 job 成功完成后才会执行
