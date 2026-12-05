@@ -1,21 +1,22 @@
 # 故障注入与一致性测试报告
 
 本报告记录测试最小闭环的一次真实执行：3 节点进程内 Raft 集群、4 类故障场景、
-5 条安全不变量、Porcupine 线性一致性检查、明文 TCP 全栈回环，以及失败留证与
-固定种子复现。数字来自本机 2026-12-05 的一次运行，可用文末命令重跑。
+5 条安全不变量、Porcupine 线性一致性检查、明文 TCP 全栈回环、真实进程 SIGKILL
+崩溃恢复，以及失败留证与固定种子复现。数字来自本机 2026-12-05 的一次运行，
+可用文末命令重跑。
 
 ## 执行条件
 
 | 项 | 值 |
 |---|---|
-| 代码基线 | `db832cd` + 截至此次提交的工作区改动 |
+| 代码基线 | `94ed620` + 本次工作区改动 |
 | 环境 | Linux 7.0.0-44-generic / amd64，Go 1.26.3 |
-| 一键命令 | `make test-fault`（含主用例）；`make test-linearizability`（只跑线性一致性）；`make test-fullstack`（只跑全栈回环） |
-| 等价命令 | `go test -race -tags=fault -count=1 -timeout 5m -v ./test/integration/ -seed 12345` |
-| CI 门禁 | `fault-consistency` job，`timeout-minutes: 5`，失败上传现场 |
+| 一键命令 | `make test-fault`（含主用例）；`make test-linearizability`（只跑线性一致性）；`make test-fullstack`（只跑全栈回环）；`make test-process`（真实进程崩溃恢复） |
+| 等价命令 | `go test -race -tags=fault -count=1 -timeout 5m -v ./test/integration/ -seed 12345`；真实进程：`go test -race -tags=process -count=1 -timeout 3m -v ./test/integration/ -run '^TestProcess' -seed 12345` |
+| CI 门禁 | `fault-consistency` job 跑 `make test-fault`；`process-crash-recovery` job 跑 `make test-process`（`process` 构建标签不在默认 `go test ./...` 内，必须显式执行）；两个 job 都使用与 `build-and-test` 相同的 `paths-filter`（仅代码变更时运行）、`timeout-minutes: 5`，失败分别上传现场 |
 | 种子 | `12345`（固定；报告中的受害者、写入条数与客户端操作序列都由它决定） |
-| 总耗时 | `36.366s`（`go test` 包级统计；其中线性一致性主用例 19.59s，全栈回环 4 个用例合计 1.94s） |
-| 结果 | 15/15 PASS |
+| 总耗时 | 故障套件 `36.366s`（`go test` 包级统计；其中线性一致性主用例 19.59s，全栈回环 4 个用例合计 1.94s）；真实进程单次 `8.44s`（包级 `9.473s`） |
+| 结果 | 故障套件 15/15 PASS；真实进程 1/1 PASS |
 
 ## 核心场景 × 不变量
 
@@ -89,12 +90,68 @@ Watch 事件分发，以及 Leader 切换后的重试。
 边界：这组用例不启动 gRPC，因此 proto 编解码与 Follower -> Leader 的网络转发
 不在覆盖内；它验证的是转发“落地之后”的 Server 真实路径。
 
+## 真实进程崩溃恢复（T4-lite）
+
+前面的 T2 故障场景是在同一个测试进程里停止节点，节点仍会走正常的
+`Server.Stop`/`Close` 路径；它不能证明进程被 `SIGKILL` 后 WAL/bbolt 能从
+磁盘恢复。这一组用例编译并启动 3 个真实的 `mini-etcd` 二进制，走完整的
+`main.go` 启动路径：`OpenWAL`、bbolt、`LoadSnapshot`、`RestartNode`、
+启动 gRPC。
+
+场景：
+
+1. 三个真实进程通过动态端口组成集群，轮询 gRPC 找到 Leader；
+2. 从一个 Follower 写入三条已确认数据（客户端只连该 Follower，服务端把写
+   转发给 Leader，顺带覆盖真实的 Follower -> Leader gRPC 转发）；
+3. 对 Leader 发 `SIGKILL`，剩余两个节点选出新 Leader 并读回数据；
+4. 用同一个 data-dir 重启旧 Leader，只传 `-id`、`-data-dir` 和空 TLS 参数，不传任何
+   raft/gRPC/peers 参数；
+5. 从重启后的旧 Leader 读回崩溃前的三条写入（D-01）；
+6. 让重启后的旧 Leader 作为客户端，把一条新写入转发给当前 Leader，
+   再从三个节点读回（成员表恢复 + 重新加入复制组）。
+
+| 验证点 | 测试 | 结果 | 关键数据 |
+|---|---|---|---|
+| SIGKILL Leader + 同目录重启（D-01） | `TestProcessLeaderCrashRecovery` | PASS | 8.44s；3 条已确认写；新 Leader 读回；旧 Leader 仅凭 `-id`/`-data-dir`/空 TLS 参数重启后读回 |
+| 成员表恢复（D-04 的地址恢复部分） | `TestProcessLeaderCrashRecovery` | PASS | 重启节点从状态机恢复 3 个成员的 raft/gRPC 地址，并能向新 Leader 转发新写入 |
+| 真实进程连续运行 | 同上 `-count=3` | PASS | 25.914s；三次分别在 node 3/1/2 上杀 Leader，均恢复 |
+
+重启日志的关键观测点（节选）：
+
+```text
+[Node 2] 从状态机恢复成员表: map[1:{...} 2:{...} 3:{...}]
+[Node 2] 检测到 WAL，重新启动 Raft 节点 (Restart)
+newRaft 2 [peers: [1,2,3], term: 2, commit: 11, applied: 3, lastindex: 11]
+[mvcc] Put: appliedIndex 5 <= current consistentIndex 11, skipping duplicate entry
+...
+2 [term: 2] received a MsgHeartbeat message with higher term from 3 [term: 3]
+2 became follower at term 3
+raft.node: 2 elected leader 3 at term 3
+gRPC API Server 启动，监听 [::]:45485
+```
+
+现场策略：失败时保留 `meta.json`、`processes.json`、每个进程的
+`node-*.log`（重启使用 `node-*-restart-N.log`）和各节点 `data/node-*/`
+下的 `wal/snap/backend`；成功用例默认清理，`MINI_ETCD_KEEP_ARTIFACTS=1`
+可保留。
+
+边界：这是 T4-lite，不是完整的 T4。只覆盖单次 `SIGKILL` Leader 和普通
+数据规模，不在快照落盘或 WAL 截断窗口内注入崩溃，也不模拟掉电/全集群
+崩溃；为不依赖未提交的测试证书，进程测试显式关闭 TLS，使用明文 gRPC 和
+Raft TCP。进程测试必须串行：metrics 端口是 `2112 + id` 固定值。
+
+D-01 的断言口径是“重启后的节点最终能读到已确认写”：它可能来自本地 WAL
+重放，也可能来自新 Leader 的日志追赶；测试不区分两者。若要单独证明某个
+节点本地磁盘是唯一副本，需要隔离其他节点，这超出 T4-lite。
+
 ## 稳定性与复现
 
 - 单次运行：`15/15 PASS`，`36.366s`（含线性一致性主用例 19.59s、全栈回环 1.94s）。
 - P0 故障子集此前连续运行 10 次：`131.081s` PASS，无 flaky。
 - 线性一致性主用例单独 `-count=3` 连续运行：`63.644s`，3 次均为 `Ok`。
 - 全栈回环 4 个用例 `-count=3` 连续运行：`7.100s` PASS。
+- 真实进程崩溃恢复 `-count=3` 连续运行：`25.914s` PASS，三次杀死的 Leader
+  分别是 node 3/1/2，均能从同目录恢复。
 - 固定 `-seed 12345` 时，`seed_scenario_test.go` 的受害者、写入条数和探针序列可重复；
   主用例的客户端操作序列也由同一个 seed 决定。
   `meta.json` 里保存同一个 seed 和可直接执行的重跑命令。
@@ -103,19 +160,23 @@ Watch 事件分发，以及 Leader 切换后的重试。
   `events.log`、`data/node-{1,2,3}/`；还包含 `history.jsonl`、
   `porcupine-history.jsonl`（违例时含 `porcupine.html`）。成功用例默认清理，
   `MINI_ETCD_KEEP_ARTIFACTS=1` 可保留。
+- 真实进程失败时额外保留 `processes.json`（PID、地址、启动次数、退出状态）
+  和每个进程的 `node-*.log` / `node-*-restart-N.log`。
 
 ## 范围与诚实边界
 
 本报告证明的是最小闭环：进程内 3 节点、定向断链/停节点、多数派可用性、
 5 条安全断言、最终状态收敛，健康集群上 1 万条 put/get 历史的线性一致性，
-以及明文 TCP + 真 Server 上的 Put/Get/Txn/Watch 回环。它不声称：
+明文 TCP + 真 Server 上的 Put/Get/Txn/Watch 回环，以及真实进程 `SIGKILL`
+Leader 后的同目录崩溃恢复。它不声称：
 
-- 真实 `SIGKILL` 的崩溃一致性（当前 T2 是进程停止模拟，真实进程恢复待做）；
+- 任意时刻崩溃的一致性：T4-lite 只覆盖单次 `SIGKILL` Leader 和普通数据规模；
+  快照落盘/WAL 截断窗口、掉电、全集群崩溃、滚动重启仍未覆盖；
 - 故障期间完整客户端历史的线性一致性（主用例是健康集群；known/unknown
   混合的故障历史仍会排除 unknown，因此不是全量历史检查）；
 - 跨 key 事务、Watch 事件流的线性一致性；
-- gRPC 编解码与 Follower→Leader 网络转发（全栈回环直接在 Server 层调用
-  `Handle*`，转发落地之后的路径才有覆盖）；
+- 全量 gRPC 接口的编解码与转发：全栈回环不经过 gRPC；T4-lite 的普通写只
+  覆盖了 Put 的 Follower→Leader 转发，未覆盖 Watch/Lease 等流式接口；
 - Watch 不丢事件、租约到期瞬间精确回收等超出文档承诺的语义。
 
 重跑并刷新本报告：
@@ -124,5 +185,7 @@ Watch 事件分发，以及 Leader 切换后的重试。
 make test-fault
 make test-linearizability
 make test-fullstack
+make test-process
+go test -race -tags=process -count=3 -timeout 3m ./test/integration/ -run '^TestProcess' -seed 12345
 go test -race -tags=fault -count=10 -timeout 10m ./test/integration/ -seed 12345
 ```

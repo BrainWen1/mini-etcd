@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -43,9 +44,18 @@ func main() {
 	grpcAddrFlag := flag.String("grpc-addr", "", "gRPC API address of this node, e.g. 127.0.0.1:10004")
 	peersFlag := flag.String("peers", "", "Known cluster members' raft addresses: 1=127.0.0.1:8001,2=127.0.0.1:8002")
 	grpcPeersFlag := flag.String("grpc-peers", "", "Known cluster members' gRPC addresses: 1=127.0.0.1:10001,2=127.0.0.1:10002")
+
+	// 数据目录与 TLS 参数显式可配，默认值保持原来的 ./data 布局和 ./certs 证书。
+	// 真实进程测试会把数据目录指到临时目录，并把三个证书路径置空以使用明文；
+	// 这样多个集群不会互相覆盖，也不依赖仓库里未提交的测试证书。
+	dataDirFlag := flag.String("data-dir", "./data", "data root directory; WAL/snapshot/backend are placed under <dir>/{wal,snap,backend}/<id>")
+	certFileFlag := flag.String("cert-file", "./certs/node1.crt", "TLS certificate file; leave all three TLS flags empty to disable TLS")
+	keyFileFlag := flag.String("key-file", "./certs/node1.key", "TLS private key file")
+	caFileFlag := flag.String("ca-file", "./certs/ca.crt", "TLS CA file")
+
 	flag.Parse()
 
-	log.Printf("启动 mini-etcd 节点，参数: id=%d, join=%v, raft-addr=%s, grpc-addr=%s, peers=%s, grpc-peers=%s", *idFlag, *joinFlag, *raftAddrFlag, *grpcAddrFlag, *peersFlag, *grpcPeersFlag)
+	log.Printf("启动 mini-etcd 节点，参数: id=%d, join=%v, raft-addr=%s, grpc-addr=%s, peers=%s, grpc-peers=%s, data-dir=%s", *idFlag, *joinFlag, *raftAddrFlag, *grpcAddrFlag, *peersFlag, *grpcPeersFlag, *dataDirFlag)
 
 	id := *idFlag
 	if id == 0 {
@@ -88,9 +98,17 @@ func main() {
 		grpcAddrMap[id] = *grpcAddrFlag
 	}
 
-	// 配置当前节点参数
+	// 配置当前节点参数。
+	// 数据路径按节点 ID 分开，和 config.Default 的默认布局保持一致；
+	// 默认值不变，改动只是为了测试/多实例部署能把数据根目录挪到隔离位置。
 	cfg := config.Default(id, peersAddrMap, grpcAddrMap)
 	cfg.Join = join
+	cfg.WALPath = filepath.Join(*dataDirFlag, "wal", strconv.FormatUint(id, 10))
+	cfg.SnapshotPath = filepath.Join(*dataDirFlag, "snap", strconv.FormatUint(id, 10))
+	cfg.BackendPath = filepath.Join(*dataDirFlag, "backend", strconv.FormatUint(id, 10))
+	cfg.CertFile = *certFileFlag
+	cfg.KeyFile = *keyFileFlag
+	cfg.CAFile = *caFileFlag
 
 	// 启动节点
 	// 创建节点数据目录
@@ -152,6 +170,11 @@ func main() {
 	if members, err := mvccStorage.GetMembers(); err != nil {
 		log.Printf("[Node %d] Warning: failed to load membership from state machine: %v", id, err)
 	} else {
+		if len(members) > 0 {
+			// 这行日志是真实进程恢复测试的观测点：重启时只给 -id 和 -data-dir，
+			// 成员地址必须完全来自状态机；日志里能看到实际恢复出的 raft/gRPC 地址。
+			log.Printf("[Node %d] 从状态机恢复成员表: %v", id, members)
+		}
 		cfg.MergeMembers(members)
 	}
 

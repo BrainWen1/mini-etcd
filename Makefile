@@ -34,7 +34,12 @@ LINEARIZABILITY_TIMEOUT ?= 5m
 # 不启动 gRPC；当前一次完整运行约 2 秒（本机 -race）。
 FULLSTACK_TIMEOUT ?= 3m
 
-.PHONY: proto build test test-fault test-linearizability test-fullstack clean
+# 真实进程崩溃恢复测试的独立预算。
+# 这组用例会编译并启动 3 个真实二进制，SIGKILL Leader 后再同目录重启；
+# 进程启动、选主和日志重放都比进程内测试慢，给 3 分钟上限。
+PROCESS_TIMEOUT ?= 3m
+
+.PHONY: proto build test test-fault test-linearizability test-fullstack test-process clean
 
 # 编译 .proto 文件生成 gRPC 代码
 # 修改 .proto 后必须重新生成，生成物与 .proto 一起提交。
@@ -94,6 +99,26 @@ test-fullstack:
 	go test -race -count=1 -timeout $(FULLSTACK_TIMEOUT) -v \
 		./test/integration/ \
 		-run '^TestFullStack' \
+		-seed $(FAULT_SEED)
+
+# 运行真实进程崩溃恢复测试（T4-lite）：3 个二进制 + SIGKILL Leader + 同目录重启。
+#
+# 使用 process 构建标签隔离：默认的 `go test ./...` 不会编译这组用例，
+# 本地开发可以保持快速反馈；CI 里则由独立的 process-crash-recovery job
+# 显式执行 `make test-process`，避免这组用例被构建标签“藏起来”而漏跑。
+#
+# 与进程内 stop 的区别：SIGKILL 不执行任何 defer/Close/fsync，验证的是
+# WAL/bbolt 的真实崩溃恢复路径；重启旧 Leader 时只传 -id 和 -data-dir，
+# 不传地址/peers，成员地址必须从状态机成员表恢复。
+#
+# 必须串行运行：metrics 端口按 2112+id 固定，并发启动同 ID 集群会冲突。
+# 失败时保留 <FAULT_ARTIFACTS>/<TestName>-*/ 下的 node-*.log、
+# processes.json、meta.json 和各节点数据目录。
+test-process:
+	MINI_ETCD_TEST_ARTIFACTS="$(FAULT_ARTIFACTS)" \
+	go test -race -tags=process -count=1 -timeout $(PROCESS_TIMEOUT) -v \
+		./test/integration/ \
+		-run '^TestProcess' \
 		-seed $(FAULT_SEED)
 
 # 清理生成的 gRPC 代码

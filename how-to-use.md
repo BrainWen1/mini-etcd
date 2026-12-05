@@ -327,6 +327,8 @@ go run ./cmd/mini-etcd -id 1 \
 - 三台机器的 `-peers` / `-grpc-peers` 必须**完全一致**，否则 bootstrap 出来的成员表不同，集群无法正常工作。
 - `-raft-addr` 同时是 Raft 的监听地址和通告地址；`-grpc-addr` 只影响通告地址，gRPC 实际仍监听 `0.0.0.0:<port>`。
 - 在多机场景不要传 `-raft-addr 0.0.0.0:800N`：这个值会被写进成员表，其他节点和之后动态加入的节点会拿到一个不可达地址。
+- `-data-dir` 默认是 `./data`，WAL、快照和 bbolt 分别落在 `<data-dir>/{wal,snap,backend}/<id>`；多实例或测试时用它隔离数据。
+- `-cert-file`、`-key-file`、`-ca-file` 三个参数同时为空时节点使用明文。只应在本地调试或完全受信的测试网络里这样做，生产环境必须保留 mTLS。
 - 防火墙放行 `8001-8003`（节点间）和 `10001-10003`（客户端）。
 - 至少两台启动后才会选出 Leader；客户端连任意一台即可。
 - 如果不想用 IP，也可以给三台机器配置可解析的主机名，并把主机名加进 SAN（`EXTRA_SAN="DNS:node-a,DNS:node-b,DNS:node-c"`），然后用主机名启动和访问。
