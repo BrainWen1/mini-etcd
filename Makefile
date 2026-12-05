@@ -29,7 +29,12 @@ FAULT_ARTIFACTS ?= $(CURDIR)/test_logs/fault-artifacts
 # 会降到 1000 条，便于快速回归。
 LINEARIZABILITY_TIMEOUT ?= 5m
 
-.PHONY: proto build test test-fault test-linearizability clean
+# 全栈回环测试的独立预算。
+# 这组用例启动三套真实 TCP 监听器和 Server，直接调用 HandlePut/Get/Txn/Watch，
+# 不启动 gRPC；当前一次完整运行约 2 秒（本机 -race）。
+FULLSTACK_TIMEOUT ?= 3m
+
+.PHONY: proto build test test-fault test-linearizability test-fullstack clean
 
 # 编译 .proto 文件生成 gRPC 代码
 # 修改 .proto 后必须重新生成，生成物与 .proto 一起提交。
@@ -72,6 +77,23 @@ test-linearizability:
 	go test -race -count=1 -timeout $(LINEARIZABILITY_TIMEOUT) -v \
 		./test/integration/ \
 		-run '^(TestPorcupineKVModelSanity|TestHistoryUnknownResult|TestLinearizabilityPorcupine)$$' \
+		-seed $(FAULT_SEED)
+
+# 运行全栈回环测试：明文 TCP + 真 Server，直接调用 HandlePut/Get/Txn/Watch。
+#
+# 与 test-fault 的区别：
+#   - test-fault 的故障场景使用 MemoryNetwork，便于精确注入有向链路故障；
+#   - 这里把 Transport 换成真实 TCP，组装完整的 server.Server，覆盖
+#     TCP 建连、日志复制、ReadIndex 跨节点读、Watch 分发和 Leader 切换后的重试；
+#   - 不启动 gRPC，因此 proto 编解码与 Follower -> Leader 的网络转发不在这组用例内。
+#
+# 失败时现场同样保存在 test_logs/fault-artifacts/<TestName>-*/，
+# 包含 meta.json、status.json、events.log 和各节点 wal/snap/backend 目录。
+test-fullstack:
+	MINI_ETCD_TEST_ARTIFACTS="$(FAULT_ARTIFACTS)" \
+	go test -race -count=1 -timeout $(FULLSTACK_TIMEOUT) -v \
+		./test/integration/ \
+		-run '^TestFullStack' \
 		-seed $(FAULT_SEED)
 
 # 清理生成的 gRPC 代码
