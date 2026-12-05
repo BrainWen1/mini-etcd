@@ -523,6 +523,15 @@ func (a *Applier) GetSnapshot() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// StateDigest 返回 MVCC 状态机的逻辑状态摘要，供故障注入测试在 quiesce 后
+// 比较各节点是否收敛（S-01/S-03/C-05）。
+//
+// 摘要不包含 Applier 的幂等表：它是去重缓存，不属于 MVCC 状态机；
+// 完整版（含幂等表 key 集合与 LRU 顺序）见 docs/todo.md 的 P1-6。
+func (a *Applier) StateDigest() (mvcc.StateDigest, error) {
+	return a.mvccStorage.StateDigest()
+}
+
 // Get 获取状态机中指定 key 的值，第二个返回值表示 key 是否存在
 func (a *Applier) Get(key string) (string, bool) {
 	val, err := a.mvccStorage.Get(key)
