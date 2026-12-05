@@ -1,8 +1,8 @@
 # 故障注入与一致性测试报告
 
 本报告记录测试最小闭环的一次真实执行：3 节点进程内 Raft 集群、4 类故障场景、
-5 条安全不变量，以及失败留证与固定种子复现。数字来自本机 2026-12-05 的一次运行，
-可用文末命令重跑。
+5 条安全不变量、Porcupine 线性一致性检查，以及失败留证与固定种子复现。
+数字来自本机 2026-12-05 的一次运行，可用文末命令重跑。
 
 ## 执行条件
 
@@ -10,12 +10,12 @@
 |---|---|
 | 代码基线 | `db832cd` + 截至此次提交的工作区改动 |
 | 环境 | Linux 7.0.0-44-generic / amd64，Go 1.26.3 |
-| 一键命令 | `make test-fault` |
+| 一键命令 | `make test-fault`（含主用例）；`make test-linearizability`（只跑线性一致性） |
 | 等价命令 | `go test -race -tags=fault -count=1 -timeout 5m -v ./test/integration/ -seed 12345` |
 | CI 门禁 | `fault-consistency` job，`timeout-minutes: 5`，失败上传现场 |
-| 种子 | `12345`（固定；报告中的受害者与写入条数都由它决定） |
-| 总耗时 | `14.026s`（`go test` 包级统计） |
-| 结果 | 8/8 PASS |
+| 种子 | `12345`（固定；报告中的受害者、写入条数与客户端操作序列都由它决定） |
+| 总耗时 | `35.663s`（`go test` 包级统计；其中主用例 20.89s） |
+| 结果 | 11/11 PASS |
 
 ## 核心场景 × 不变量
 
@@ -43,29 +43,55 @@
 | `faultTransport` 精确切断单向链路、恢复、重复注入 | `TestFaultTransportCutsDirectedLink` | PASS | 0.10s |
 | 隔离 Follower 后多数派提交，恢复后摘要一致 | `TestClusterIsolatesFollowerAndRecovers` | PASS | 0.85s |
 
+## 线性一致性（Porcupine）
+
+工作负载：3 节点进程内集群，4 个并发客户端各顺序执行 2500 条逻辑操作，
+共 1 万条；key 从 8 个 key 中随机选择，60% put、40% get。写请求发给当前
+稳定 Leader 并等待本地状态机应用；读请求轮询 3 个节点，先做 ReadIndex 再读
+本地 MVCC。每个逻辑写有稳定的 `client_request_id`，重试复用它；单次尝试
+超时的写记 `unknown`，不进入交给 Porcupine 的成功历史。
+
+| 验证点 | 测试 | 结果 | 关键数据 |
+|---|---|---|---|
+| 模型能拒绝非法历史（防止“永远返回 true”） | `TestPorcupineKVModelSanity` | PASS | 顺序读旧值判 `Illegal`，并发读旧值判 `Ok` |
+| 超时写记 `unknown`，不进入成功历史 | `TestHistoryUnknownResult` | PASS | 2 次 150ms 超时尝试；`history.jsonl` 1 条 unknown，`porcupine-history.jsonl` 为空 |
+| 1 万条并发历史的线性一致性 | `TestLinearizabilityPorcupine` | PASS | 10,000 ops / 8 partitions；工作负载 20.13s，Porcupine 检查 54ms，结果 `Ok` |
+
+现场文件：`history.jsonl`（全部逻辑操作，含 unknown/error）、
+`porcupine-history.jsonl`（只含 ok，交给 Porcupine 的输入）。
+若判定为 `Illegal`，测试会额外生成 `porcupine.html`，用浏览器打开即可
+查看反例与部分线性化顺序。
+
 ## 稳定性与复现
 
-- 单次运行：`8/8 PASS`，`14.026s`。
-- 连续运行 10 次：`go test -race -tags=fault -count=10 -timeout 10m ./test/integration/ -seed 12345`，`131.081s` PASS，无 flaky。
+- 单次运行：`11/11 PASS`，`35.663s`（含主用例 20.89s）。
+- P0 故障子集此前连续运行 10 次：`131.081s` PASS，无 flaky。
+- 主用例单独 `-count=3` 连续运行：`63.644s`，3 次均为 `Ok`。
 - 固定 `-seed 12345` 时，`seed_scenario_test.go` 的受害者、写入条数和探针序列可重复；
+  主用例的客户端操作序列也由同一个 seed 决定。
   `meta.json` 里保存同一个 seed 和可直接执行的重跑命令。
 - 失败时现场保留在 `test_logs/fault-artifacts/<TestName>-*/`：
   `meta.json`（seed、重跑命令）、`status.json`（节点状态/摘要/链路策略）、
-  `events.log`、`data/node-{1,2,3}/`。成功用例默认清理，
+  `events.log`、`data/node-{1,2,3}/`；还包含 `history.jsonl`、
+  `porcupine-history.jsonl`（违例时含 `porcupine.html`）。成功用例默认清理，
   `MINI_ETCD_KEEP_ARTIFACTS=1` 可保留。
 
 ## 范围与诚实边界
 
 本报告证明的是最小闭环：进程内 3 节点、定向断链/停节点、多数派可用性、
-5 条安全断言和最终状态收敛。它不声称：
+5 条安全断言、最终状态收敛，以及健康集群上 1 万条 put/get 历史的线性一致性。
+它不声称：
 
 - 真实 `SIGKILL` 的崩溃一致性（当前 T2 是进程停止模拟，真实进程恢复待做）；
-- 全量线性一致性（Porcupine 历史检查待做）；
+- 故障期间完整客户端历史的线性一致性（主用例是健康集群；known/unknown
+  混合的故障历史仍会排除 unknown，因此不是全量历史检查）；
+- 跨 key 事务、Watch 事件流的线性一致性；
 - Watch 不丢事件、租约到期瞬间精确回收等超出文档承诺的语义。
 
 重跑并刷新本报告：
 
 ```bash
 make test-fault
+make test-linearizability
 go test -race -tags=fault -count=10 -timeout 10m ./test/integration/ -seed 12345
 ```

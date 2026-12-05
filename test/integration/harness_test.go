@@ -599,9 +599,23 @@ func (c *testCluster) waitApplied(ids []uint64, target uint64, timeout time.Dura
 // 没有多数派时这里会超时，这正是少数派应该表现出的行为。
 func (c *testCluster) proposePut(n *testNode, key, value string, timeout time.Duration) error {
 	c.t.Helper()
+	return c.proposePutWithClientID(n, "", key, value, timeout)
+}
+
+// proposePutWithClientID 在 proposePut 的基础上携带客户端请求 ID。
+//
+// 这是客户端历史检查的关键：一次逻辑写的多次重试必须复用同一个
+// ClientRequestID，才能让状态机的幂等表（apply.dedupClientRequest）把
+// “超时后重试、但第一次其实已经提交”的重复日志去重。
+//
+// 注意每次尝试仍然生成新的内部 RequestID（reqID）：它只用于把本次尝试
+// 和本地 Applier 的 waiter 对上，不参与跨节点幂等判定。两个 ID 的职责
+// 必须分开，否则重试会覆盖上一次尝试的 waiter。
+func (c *testCluster) proposePutWithClientID(n *testNode, clientRequestID, key, value string, timeout time.Duration) error {
+	c.t.Helper()
 
 	reqID := fmt.Sprintf("integration-%d", c.seq.Add(1))
-	data, err := types.EncodePutCommand(reqID, key, value, 0)
+	data, err := types.EncodePutCommandWithClientID(reqID, clientRequestID, key, value, 0)
 	if err != nil {
 		return fmt.Errorf("encode PUT: %w", err)
 	}
