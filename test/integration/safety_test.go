@@ -183,10 +183,13 @@ func (s *safetyChecker) assertMinorityReadRejected(n *testNode, key string, time
 
 // assertConverged 断言 S-03/C-05：所有指定节点 quiesce 后 revision、
 // consistentIndex 和完整状态摘要都相同。
+//
+// 关键点：先 quiesce 再比较。quiesce 会写探针、等 appliedIndex 追平并
+// 连续稳定 digestStableWindow，避免把“follower 还没追到”误报成状态分歧。
 func (s *safetyChecker) assertConverged(ids []uint64) mvcc.StateDigest {
 	s.t.Helper()
 
-	digest := s.c.waitDigestEqual(ids, applyBudget)
+	digest := s.c.quiesce(ids, applyBudget)
 	for _, id := range ids {
 		got, err := s.c.node(id).ap.StateDigest()
 		if err != nil {

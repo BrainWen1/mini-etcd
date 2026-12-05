@@ -234,7 +234,11 @@ type testCluster struct {
 	ids       []uint64
 	nodes     map[uint64]*testNode
 
-	dataRoot  string
+	dataRoot string
+	// seed 是本次测试进程的故障种子；现场目录和重跑命令都从这里取值。
+	seed int64
+	// artifacts 负责失败现场与 events.log 生命周期。
+	artifacts *artifactStore
 	seq       atomic.Uint64
 	closeOnce sync.Once
 }
@@ -252,6 +256,11 @@ func newTestCluster(t *testing.T, ids ...uint64) *testCluster {
 		grpcPeers[id] = fmt.Sprintf("127.0.0.1:%d", 19000+id)
 	}
 
+	seed := activeTestSeed()
+	// 不再使用 t.TempDir()：testing 会在测试结束时无条件删除它，
+	// 失败现场就没了。artifactStore 自己管理目录，成功时删除、失败时保留。
+	artifacts := newArtifactStore(t)
+
 	c := &testCluster{
 		t:         t,
 		net:       transport.NewMemoryNetwork(),
@@ -260,9 +269,12 @@ func newTestCluster(t *testing.T, ids ...uint64) *testCluster {
 		grpcPeers: grpcPeers,
 		ids:       append([]uint64(nil), ids...),
 		nodes:     make(map[uint64]*testNode, len(ids)),
-		dataRoot:  t.TempDir(),
+		dataRoot:  artifacts.dataDir,
+		seed:      seed,
+		artifacts: artifacts,
 	}
-	t.Cleanup(c.close)
+	t.Cleanup(c.finish)
+	t.Logf("故障种子 seed=%d；重跑: %s", seed, rerunCommand(t.Name(), seed))
 
 	for _, id := range ids {
 		c.startNode(id)
