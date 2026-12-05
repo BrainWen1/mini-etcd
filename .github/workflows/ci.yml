@@ -191,7 +191,29 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
+    # 与 build-and-test 使用同一组过滤规则：只改文档/README 时不启动测试。
+    # 三处 filters 需要同步修改，避免某个 job 在文档-only 变更下空跑。
+    - name: Check for code changes
+      uses: dorny/paths-filter@v3
+      id: filter
+      with:
+        filters: |
+          code:
+            - '**/*.go'
+            - 'go.mod'
+            - 'go.sum'
+            - 'api/**'
+            - 'Dockerfile'
+            - 'Makefile'
+            - 'docker-compose*.yml'
+            - 'prometheus/**'
+            - 'generate_certs.sh'
+            - 'scripts/**'
+            - 'test.sh'
+            - 'test_lock.sh'
+
     - name: Setup Go
+      if: steps.filter.outputs.code == 'true'
       uses: actions/setup-go@v5
       with:
         go-version-file: 'go.mod'
@@ -199,15 +221,76 @@ jobs:
 
     # 固定 seed=12345（Makefile 默认值），结果与 docs/testing-report.md 可比。
     - name: Run fault-injection tests
+      if: steps.filter.outputs.code == 'true'
       run: make test-fault
 
     # actions/upload-artifact 默认在 job 失败时也会执行到这里；
     # 这里显式限定 failure()，成功用例不产生无用 artifact。
     - name: Upload fault artifacts
-      if: failure()
+      if: failure() && steps.filter.outputs.code == 'true'
       uses: actions/upload-artifact@v4
       with:
         name: fault-artifacts
+        path: test_logs/fault-artifacts
+        if-no-files-found: ignore
+
+  # 真实进程崩溃恢复测试。
+  #
+  # 测试文件带 process 构建标签，默认的 `go test ./...` 不会编译它；
+  # 如果只保留 build-and-test 里的全量单测，这个用例实际上不会在 CI 执行。
+  # 因此单独成一个 job，显式跑 `make test-process`：
+  #   - 用例内部会编译并启动 3 个真实 mini-etcd 进程，再 SIGKILL Leader，
+  #     对 runner 没有额外依赖，但需要独立进程和端口，和单测分开更清晰；
+  #   - 独立 5 分钟超时 + 独立 artifact，失败时能直接拿到 node-*.log、
+  #     processes.json 和节点数据目录；
+  #   - 和 fault-consistency 一样只需要 Go 工具链，可以并行执行。
+  process-crash-recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    # 与 build-and-test 使用同一组过滤规则：只改文档/README 时不启动真实进程。
+    # 三处 filters 需要同步修改，避免某个 job 在文档-only 变更下空跑。
+    - name: Check for code changes
+      uses: dorny/paths-filter@v3
+      id: filter
+      with:
+        filters: |
+          code:
+            - '**/*.go'
+            - 'go.mod'
+            - 'go.sum'
+            - 'api/**'
+            - 'Dockerfile'
+            - 'Makefile'
+            - 'docker-compose*.yml'
+            - 'prometheus/**'
+            - 'generate_certs.sh'
+            - 'scripts/**'
+            - 'test.sh'
+            - 'test_lock.sh'
+
+    - name: Setup Go
+      if: steps.filter.outputs.code == 'true'
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: 'go.mod'
+        cache: true
+
+    # 测试会串行启动 3 个进程；metrics 端口固定为 2112+id，不能并行跑多套。
+    # 动态端口只用于 Raft/gRPC，避免和 runner 上其他服务冲突。
+    - name: Run real-process crash recovery test
+      if: steps.filter.outputs.code == 'true'
+      run: make test-process
+
+    - name: Upload process artifacts
+      if: failure() && steps.filter.outputs.code == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: process-artifacts
         path: test_logs/fault-artifacts
         if-no-files-found: ignore
 

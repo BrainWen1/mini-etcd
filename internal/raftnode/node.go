@@ -76,6 +76,10 @@ type RaftNode struct {
 	lastSnapshotIndex atomic.Uint64
 	confState         raftpb.ConfState // 记录当前集群的配置状态
 
+	// snapshotThreshold 是触发本地快照的日志条数阈值。
+	// 来自 Config，便于故障注入测试把阈值调小；Run 循环只读，不需要加锁。
+	snapshotThreshold uint64
+
 	leaderID uint64       // 当前节点认为的 Leader ID
 	mu       sync.RWMutex // 保护 leaderID 的读写锁
 
@@ -307,13 +311,21 @@ func NewRaftNode(cfg config.Config, storage Storage, trans Transport, applier Ap
 		members[id] = config.Member{ID: id, RaftAddr: raftAddr, GRPCAddr: cfg.GRPCPeers[id]}
 	}
 
+	// 0 表示调用方没有显式配置（直接构造 Config 的测试/嵌入式使用），
+	// 回退到默认值，避免“每条日志都打一次快照”这种意外行为。
+	snapshotThreshold := cfg.SnapshotThreshold
+	if snapshotThreshold == 0 {
+		snapshotThreshold = config.DefaultSnapshotThreshold
+	}
+
 	rn := &RaftNode{
 		Node:              node,
 		storage:           storage,
 		trans:             trans,
 		applier:           applier,
-		confState:         confState, // 使用从 Storage 中读取的 ConfState 初始化
-		leaderID:          0,         // 初始化为 0，表示尚未确定 Leader
+		confState:         confState,         // 使用从 Storage 中读取的 ConfState 初始化
+		snapshotThreshold: snapshotThreshold, // 快照阈值来自 Config
+		leaderID:          0,                 // 初始化为 0，表示尚未确定 Leader
 		nodeID:            cfg.ID,
 		readRequests:      make(chan *readIndexRequest, 64),
 		readBatches:       make(map[string]*readIndexBatch),

@@ -8,6 +8,14 @@ import (
 	"time"
 )
 
+// DefaultSnapshotThreshold 是默认的本地快照阈值：距离上一次快照超过
+// 这么多条已应用日志就生成一次快照。
+//
+// 放在 config 包而不是 raftnode 内部，是为了让进程内故障测试能把阈值调小，
+// 用几百条真实写入触发快照/日志压缩，而不必为了一个场景写一万条日志。
+// 默认值保持不变，生产行为与之前一致。
+const DefaultSnapshotThreshold uint64 = 10000
+
 type Config struct {
 	ID            uint64            // 当前节点的 ID
 	Peers         map[uint64]string // 所有节点的 ID -> Raft 通信地址映射
@@ -15,6 +23,11 @@ type Config struct {
 	TickInterval  time.Duration     // Raft 的 Tick 间隔 (每隔这个时间就触发一次 Tick)
 	ElectionTick  int               // 选举超时的 Tick 数量 (如果超过这个数量还没收到心跳，就发起选举)
 	HeartbeatTick int               // 心跳间隔的 Tick 数量 (每隔这个数量就发一次心跳)
+
+	// SnapshotThreshold 是触发本地快照的已应用日志条数。
+	// 为 0 时由 raftnode 回退到 DefaultSnapshotThreshold，避免直接构造 Config
+	// 的调用方（测试、嵌入式使用）意外把阈值变成“每条日志都打快照”。
+	SnapshotThreshold uint64
 
 	WALPath      string // WAL 文件路径
 	SnapshotPath string // 快照文件路径
@@ -32,12 +45,13 @@ type Config struct {
 
 func Default(id uint64, peers map[uint64]string, grpcPeers map[uint64]string) Config {
 	return Config{
-		ID:            id,
-		Peers:         peers,
-		GRPCPeers:     grpcPeers,
-		TickInterval:  100 * time.Millisecond,
-		ElectionTick:  10,
-		HeartbeatTick: 1,
+		ID:                id,
+		Peers:             peers,
+		GRPCPeers:         grpcPeers,
+		TickInterval:      100 * time.Millisecond,
+		ElectionTick:      10,
+		HeartbeatTick:     1,
+		SnapshotThreshold: DefaultSnapshotThreshold,
 
 		WALPath:      fmt.Sprintf("./data/wal/%d/", id),
 		SnapshotPath: fmt.Sprintf("./data/snap/%d/", id),

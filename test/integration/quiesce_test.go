@@ -24,7 +24,7 @@ import (
 	"strings"
 	"time"
 
-	"mini-etcd/internal/mvcc"
+	"mini-etcd/internal/apply"
 )
 
 // quiesceNode 是一次稳态采样中单个节点的关键字段。
@@ -33,14 +33,14 @@ type quiesceNode struct {
 	applied    uint64
 	commit     uint64
 	consistent uint64
-	digest     mvcc.StateDigest
+	digest     apply.StateDigest
 }
 
 // quiesce 写入探针并等待集群进入可比较的稳态，返回所有节点一致的摘要。
 //
 // ids 必须是当前可达、应当参与比较的节点。被隔离/已停止的节点不要传进来：
 // 它们本来就不应该追平，要求它们达到 target 会让正确行为超时。
-func (c *testCluster) quiesce(ids []uint64, timeout time.Duration) mvcc.StateDigest {
+func (c *testCluster) quiesce(ids []uint64, timeout time.Duration) apply.StateDigest {
 	c.t.Helper()
 	if len(ids) == 0 {
 		c.t.Fatal("quiesce: 没有可比较的节点")
@@ -100,7 +100,7 @@ func (c *testCluster) quiesce(ids []uint64, timeout time.Duration) mvcc.StateDig
 // 返回 error 只表示读取状态/摘要失败，调用方会按活性超时处理。
 func (c *testCluster) sampleQuiesce(ids []uint64, target uint64) ([]quiesceNode, bool, error) {
 	nodes := make([]quiesceNode, 0, len(ids))
-	var first mvcc.StateDigest
+	var first apply.StateDigest
 	stable := true
 
 	for i, id := range ids {

@@ -222,12 +222,23 @@ func (n *testNode) stopNode() {
 	})
 }
 
+// testClusterOptions 是进程内集群的可选配置。
+// 目前只有快照阈值需要按测试覆盖；零值表示使用生产默认值。
+type testClusterOptions struct {
+	// snapshotThreshold 覆盖 Config.SnapshotThreshold。
+	// 调小它可以用几百条写入触发快照/日志压缩，不必真的写一万条。
+	snapshotThreshold uint64
+}
+
 // testCluster 是共享一个 MemoryNetwork 的三节点集群。
 // 每个节点仍然使用独立的 WAL/backend 目录，因此不是“共享状态机”的假集群。
 type testCluster struct {
 	t     *testing.T
 	net   *transport.MemoryNetwork
 	links *linkPolicy
+
+	// opts 在启动节点时应用到每个节点的 Config。
+	opts testClusterOptions
 
 	peers     map[uint64]string
 	grpcPeers map[uint64]string
@@ -243,9 +254,16 @@ type testCluster struct {
 	closeOnce sync.Once
 }
 
-// newTestCluster 启动指定 ID 的进程内集群。
+// newTestCluster 启动指定 ID 的进程内集群，使用生产默认配置。
 // 地址只用于成员表内容，MemoryNetwork 实际按节点 ID 路由，不会监听端口。
 func newTestCluster(t *testing.T, ids ...uint64) *testCluster {
+	t.Helper()
+	return newTestClusterWithOptions(t, testClusterOptions{}, ids...)
+}
+
+// newTestClusterWithOptions 启动指定 ID 的进程内集群，并允许单个测试覆盖
+// 部分配置（例如把快照阈值调小，构造快照追赶场景）。
+func newTestClusterWithOptions(t *testing.T, opts testClusterOptions, ids ...uint64) *testCluster {
 	t.Helper()
 
 	slices.Sort(ids)
@@ -265,6 +283,7 @@ func newTestCluster(t *testing.T, ids ...uint64) *testCluster {
 		t:         t,
 		net:       transport.NewMemoryNetwork(),
 		links:     newLinkPolicy(),
+		opts:      opts,
 		peers:     peers,
 		grpcPeers: grpcPeers,
 		ids:       append([]uint64(nil), ids...),
@@ -340,6 +359,10 @@ func (c *testCluster) startNode(id uint64) *testNode {
 	cfg.TickInterval = testTickInterval
 	cfg.ElectionTick = testElectionTick
 	cfg.HeartbeatTick = testHeartbeatTick
+	// 0 表示沿用 Default 里的默认阈值；NewRaftNode 也会做同样的回退。
+	if c.opts.snapshotThreshold > 0 {
+		cfg.SnapshotThreshold = c.opts.snapshotThreshold
+	}
 	cfg.WALPath = walDir
 	cfg.SnapshotPath = snapDir
 	cfg.BackendPath = backendDir
@@ -599,9 +622,23 @@ func (c *testCluster) waitApplied(ids []uint64, target uint64, timeout time.Dura
 // 没有多数派时这里会超时，这正是少数派应该表现出的行为。
 func (c *testCluster) proposePut(n *testNode, key, value string, timeout time.Duration) error {
 	c.t.Helper()
+	return c.proposePutWithClientID(n, "", key, value, timeout)
+}
+
+// proposePutWithClientID 在 proposePut 的基础上携带客户端请求 ID。
+//
+// 这是客户端历史检查的关键：一次逻辑写的多次重试必须复用同一个
+// ClientRequestID，才能让状态机的幂等表（apply.dedupClientRequest）把
+// “超时后重试、但第一次其实已经提交”的重复日志去重。
+//
+// 注意每次尝试仍然生成新的内部 RequestID（reqID）：它只用于把本次尝试
+// 和本地 Applier 的 waiter 对上，不参与跨节点幂等判定。两个 ID 的职责
+// 必须分开，否则重试会覆盖上一次尝试的 waiter。
+func (c *testCluster) proposePutWithClientID(n *testNode, clientRequestID, key, value string, timeout time.Duration) error {
+	c.t.Helper()
 
 	reqID := fmt.Sprintf("integration-%d", c.seq.Add(1))
-	data, err := types.EncodePutCommand(reqID, key, value, 0)
+	data, err := types.EncodePutCommandWithClientID(reqID, clientRequestID, key, value, 0)
 	if err != nil {
 		return fmt.Errorf("encode PUT: %w", err)
 	}
@@ -767,11 +804,12 @@ func (c *testCluster) followers(leaderID uint64) []uint64 {
 	return out
 }
 
-// waitDigestEqual 等到所有指定节点的逻辑状态摘要相等，并稳定一段时间。
+// waitDigestEqual 等到所有指定节点的完整逻辑状态摘要相等，并稳定一段时间。
 //
-// 摘要来自 P0-2：比较的是 MVCC 的逻辑状态（最新值、revision、租约、成员），
-// 而不是 WAL/gob 字节；因此不会被各节点不同的历史版本或 map 顺序干扰。
-func (c *testCluster) waitDigestEqual(ids []uint64, timeout time.Duration) mvcc.StateDigest {
+// 摘要比较的是 MVCC 逻辑状态（最新值、revision、租约、成员）以及幂等表的
+// key 集合与 LRU 顺序，而不是 WAL/gob 字节或幂等表缓存结果；因此不会被
+// 各节点不同的历史版本、map 顺序或 Txn 重放结果干扰。
+func (c *testCluster) waitDigestEqual(ids []uint64, timeout time.Duration) apply.StateDigest {
 	c.t.Helper()
 
 	deadline := time.Now().Add(timeout)
@@ -806,19 +844,19 @@ func (c *testCluster) waitDigestEqual(ids []uint64, timeout time.Duration) mvcc.
 
 // digestIfEqual 返回所有节点是否得到完全相同的摘要。
 // 注意 StateDigest 包含 consistentIndex：摘要相等意味着各节点已经应用到同一个日志位置。
-func (c *testCluster) digestIfEqual(ids []uint64) (mvcc.StateDigest, bool, error) {
-	var first mvcc.StateDigest
+func (c *testCluster) digestIfEqual(ids []uint64) (apply.StateDigest, bool, error) {
+	var first apply.StateDigest
 	for i, id := range ids {
 		d, err := c.node(id).ap.StateDigest()
 		if err != nil {
-			return mvcc.StateDigest{}, false, err
+			return apply.StateDigest{}, false, err
 		}
 		if i == 0 {
 			first = d
 			continue
 		}
 		if d != first {
-			return mvcc.StateDigest{}, false, nil
+			return apply.StateDigest{}, false, nil
 		}
 	}
 	return first, true, nil
