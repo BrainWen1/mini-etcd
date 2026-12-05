@@ -382,10 +382,56 @@ func (c *testCluster) node(id uint64) *testNode {
 	return n
 }
 
+// activeIDs 返回当前还在运行的节点，保持 c.ids 的稳定顺序。
+// 停掉的节点会从 c.nodes 中删成 nil，等待 leader/摘要时不能把它们算进来。
+func (c *testCluster) activeIDs() []uint64 {
+	ids := make([]uint64, 0, len(c.ids))
+	for _, id := range c.ids {
+		if c.nodes[id] != nil {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// stop 模拟节点进程退出：先停 Raft，再关闭 WAL/backend。
+// 数据目录保留，之后可以用 restart 在同一个目录上重启。
+//
+// 注意这是进程内 T2 的“停机”，不是 SIGKILL。WAL.Save 在 Apply 之前已经落盘，
+// 所以和“已提交写已经持久化”的前提一致；真正的 kill -9 留给 P1-4 的子进程测试。
+func (c *testCluster) stop(id uint64) {
+	c.t.Helper()
+	n := c.nodes[id]
+	if n == nil {
+		c.t.Fatalf("node %d 未运行，不能重复停止", id)
+	}
+	n.stopNode()
+	c.nodes[id] = nil
+}
+
+// restart 在 stop 保留的同一数据目录上重新构造节点。
+// 启动路径与 main 一致：OpenWAL 恢复日志/快照，再 RestartNode。
+func (c *testCluster) restart(id uint64) *testNode {
+	c.t.Helper()
+	if c.nodes[id] != nil {
+		c.t.Fatalf("node %d 仍在运行，不能重复启动", id)
+	}
+	return c.startNode(id)
+}
+
 // waitLeader 等到所有存活节点对 leader 的认知一致，并稳定 leaderStableWindow。
-// 返回 leader 节点；超时会打印每个节点的状态，便于定位选举问题。
 func (c *testCluster) waitLeader(timeout time.Duration) *testNode {
 	c.t.Helper()
+	return c.waitLeaderAmong(c.activeIDs(), timeout)
+}
+
+// waitLeaderAmong 只检查指定节点。分区场景里不能把被隔离的旧 Leader 算进来：
+// 它可能仍然自认为 Leader，但已经没有多数派，不能提交任何日志。
+func (c *testCluster) waitLeaderAmong(ids []uint64, timeout time.Duration) *testNode {
+	c.t.Helper()
+	if len(ids) == 0 {
+		c.t.Fatal("waitLeaderAmong: 没有可检查的节点")
+	}
 
 	deadline := time.Now().Add(timeout)
 	var candidate uint64
@@ -393,7 +439,7 @@ func (c *testCluster) waitLeader(timeout time.Duration) *testNode {
 
 	for {
 		now := time.Now()
-		leaderID, ok := c.agreedLeader()
+		leaderID, ok := c.agreedLeaderAmong(ids)
 		if ok {
 			if candidate != leaderID {
 				candidate = leaderID
@@ -407,17 +453,18 @@ func (c *testCluster) waitLeader(timeout time.Duration) *testNode {
 		}
 
 		if now.After(deadline) {
-			c.t.Fatalf("没有在 %s 内选出稳定 leader；当前状态:\n%s", timeout, c.dumpStatuses())
+			c.t.Fatalf("节点 %v 没有在 %s 内选出稳定 leader；当前状态:\n%s",
+				ids, timeout, c.dumpStatuses())
 		}
 		time.Sleep(pollInterval)
 	}
 }
 
-// agreedLeader 检查所有节点是否都指向同一个非零 leader，
+// agreedLeaderAmong 检查指定节点是否都指向同一个非零 leader，
 // 并且该节点的 Raft 状态确实是 Leader。
-func (c *testCluster) agreedLeader() (uint64, bool) {
+func (c *testCluster) agreedLeaderAmong(ids []uint64) (uint64, bool) {
 	var leaderID uint64
-	for _, id := range c.ids {
+	for _, id := range ids {
 		n := c.nodes[id]
 		if n == nil {
 			return 0, false
@@ -431,6 +478,21 @@ func (c *testCluster) agreedLeader() (uint64, bool) {
 		} else if st.LeaderID != leaderID {
 			return 0, false
 		}
+	}
+
+	// 返回的 leader 必须属于本次检查的节点集合。
+	// 否则在隔离 Leader 的场景里，Follower 可能还认为被隔离的旧 Leader 是
+	// Leader（Status.LeaderID = 旧 Leader），但旧 Leader 根本不在 Followers
+	// 子集中，不能作为“多数派已选出新 Leader”的证据。
+	inIDs := false
+	for _, id := range ids {
+		if id == leaderID {
+			inIDs = true
+			break
+		}
+	}
+	if !inIDs {
+		return 0, false
 	}
 
 	leader := c.nodes[leaderID]
@@ -466,6 +528,32 @@ func (c *testCluster) dumpStatuses() string {
 	return b.String()
 }
 
+// waitMembers 等到所有存活节点都应用了包含 count 个成员的成员配置。
+// 用于在写数据前确认 bootstrap 的配置日志已经落地。
+func (c *testCluster) waitMembers(count int, timeout time.Duration) {
+	c.t.Helper()
+
+	deadline := time.Now().Add(timeout)
+	for {
+		ready := true
+		for _, id := range c.activeIDs() {
+			st, err := c.node(id).rn.Status()
+			if err != nil || len(st.Members) != count {
+				ready = false
+				break
+			}
+		}
+		if ready {
+			return
+		}
+		if time.Now().After(deadline) {
+			c.t.Fatalf("成员表未在 %s 内达到 %d 个成员；当前状态:\n%s",
+				timeout, count, c.dumpStatuses())
+		}
+		time.Sleep(pollInterval)
+	}
+}
+
 // waitApplied 等到所有指定节点的状态机都应用到 target。
 // 已隔离/已停止的节点不要传进来，否则一定等到超时。
 func (c *testCluster) waitApplied(ids []uint64, target uint64, timeout time.Duration) {
@@ -492,51 +580,75 @@ func (c *testCluster) waitApplied(ids []uint64, target uint64, timeout time.Dura
 	}
 }
 
-// put 通过 leader 提交一条真实 PUT，并等到 leader 本地状态机应用后返回其 appliedIndex。
-// 返回的索引可以作为其他节点的追平目标。
-func (c *testCluster) put(leader *testNode, key, value string) uint64 {
+// proposePut 提交一条真实 PUT，并只等到 Applier 通知本地应用完成。
+//
+// 与 put 的区别：它把超时/失败作为返回值交给调用方，供 L-05 断言“少数派不能
+// 返回成功”。注意 Raft 的 Propose 只表示“已入队”，真正的成功以 waiter 为准；
+// 没有多数派时这里会超时，这正是少数派应该表现出的行为。
+func (c *testCluster) proposePut(n *testNode, key, value string, timeout time.Duration) error {
 	c.t.Helper()
 
 	reqID := fmt.Sprintf("integration-%d", c.seq.Add(1))
 	data, err := types.EncodePutCommand(reqID, key, value, 0)
 	if err != nil {
-		c.t.Fatalf("EncodePutCommand: %v", err)
+		return fmt.Errorf("encode PUT: %w", err)
 	}
 
-	before := leader.status(c.t).AppliedIndex
-	waiter := leader.ap.RegisterWaiter(reqID)
-
-	ctx, cancel := context.WithTimeout(context.Background(), applyBudget)
+	waiter := n.ap.RegisterWaiter(reqID)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	if err := leader.rn.Node.Propose(ctx, data); err != nil {
-		leader.ap.RemoveWaiter(reqID)
-		c.t.Fatalf("Propose PUT %q: %v", key, err)
+
+	if err := n.rn.Node.Propose(ctx, data); err != nil {
+		n.ap.RemoveWaiter(reqID)
+		return fmt.Errorf("propose PUT %q: %w", key, err)
 	}
 
 	select {
 	case res := <-waiter:
 		if res.Err != nil {
-			c.t.Fatalf("PUT %q 应用失败: %v", key, res.Err)
+			return fmt.Errorf("apply PUT %q: %w", key, res.Err)
 		}
+		return nil
 	case <-ctx.Done():
-		leader.ap.RemoveWaiter(reqID)
-		c.t.Fatalf("PUT %q 未在 %s 内应用", key, applyBudget)
+		n.ap.RemoveWaiter(reqID)
+		return fmt.Errorf("PUT %q 未在 %s 内应用: %w", key, timeout, ctx.Err())
+	}
+}
+
+// tryPut 在 proposePut 基础上再等到 Raft 循环推进 appliedIndex，
+// 返回的索引可以作为其他节点的追平目标。
+func (c *testCluster) tryPut(leader *testNode, key, value string, timeout time.Duration) (uint64, error) {
+	c.t.Helper()
+
+	before := leader.status(c.t).AppliedIndex
+	if err := c.proposePut(leader, key, value, timeout); err != nil {
+		return 0, err
 	}
 
 	// Applier.notifyWaiter 发生在 Apply 内部，Raft 循环要在 Apply 返回后才更新
 	// RaftNode.appliedIndex；这里轮询到索引真正前进，避免采样到旧值。
-	deadline := time.Now().Add(applyBudget)
+	deadline := time.Now().Add(timeout)
 	for {
 		st := leader.status(c.t)
 		if st.AppliedIndex > before {
-			return st.AppliedIndex
+			return st.AppliedIndex, nil
 		}
 		if time.Now().After(deadline) {
-			c.t.Fatalf("PUT %q 已通知但 appliedIndex 未前进：before=%d status=%+v",
+			return 0, fmt.Errorf("PUT %q 已通知但 appliedIndex 未前进：before=%d status=%+v",
 				key, before, st)
 		}
 		time.Sleep(pollInterval)
 	}
+}
+
+// put 是 tryPut 的测试便捷包装：失败直接终止当前测试。
+func (c *testCluster) put(leader *testNode, key, value string) uint64 {
+	c.t.Helper()
+	target, err := c.tryPut(leader, key, value, applyBudget)
+	if err != nil {
+		c.t.Fatalf("%v", err)
+	}
+	return target
 }
 
 // waitValue 等到指定节点的 MVCC 读到期望值。
@@ -556,6 +668,43 @@ func (c *testCluster) waitValue(n *testNode, key, want string, timeout time.Dura
 		if time.Now().After(deadline) {
 			c.t.Fatalf("node %d 未在 %s 内读到 %s=%q（lastErr=%v）",
 				n.id, timeout, key, want, lastErr)
+		}
+		time.Sleep(pollInterval)
+	}
+}
+
+// tryLinearRead 在指定节点上执行线性一致读：
+// 先走 RaftNode.ReadIndex，等本地状态机追平读开始时已提交的全部日志，再读 MVCC。
+//
+// 这里不直接读本地 kv：少数派上的本地数据可能是旧的，直接读会把 L-05
+// “拿旧数据冒充最新数据”的 bug 放过去。ReadIndex 失败或超时是合法的活性降级；
+// 只有 ReadIndex 成功后才允许读本地状态机。
+func (c *testCluster) tryLinearRead(n *testNode, key string, timeout time.Duration) (string, error) {
+	c.t.Helper()
+
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return "", fmt.Errorf("node %d 线性读 %q 超时（lastErr=%v）", n.id, key, lastErr)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), remaining)
+		err := n.rn.ReadIndex(ctx)
+		cancel()
+		if err == nil {
+			value, getErr := n.kv.Get(key)
+			if getErr == nil {
+				return value, nil
+			}
+			lastErr = getErr
+		} else {
+			lastErr = err
+		}
+
+		if time.Now().After(deadline) {
+			return "", fmt.Errorf("node %d 线性读 %q 超时（lastErr=%v）", n.id, key, lastErr)
 		}
 		time.Sleep(pollInterval)
 	}
