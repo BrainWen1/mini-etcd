@@ -13,10 +13,13 @@ import (
 )
 
 const (
-	// 触发快照的阈值：距离上一次快照超过 snapshotThreshold 条日志就触发快照
-	snapshotThreshold = 10000
-	// MemoryStorage 压缩时保留的最近日志条数：不要全删，防止 Raft 追赶日志时越界
-	compactRetainCount = 1000
+	// CompactRetainCount 是 MemoryStorage 压缩时保留的最近日志条数：不要全删，
+	// 防止 Raft 追赶日志时越界。
+	//
+	// 导出是为了让进程内故障测试判断“follower 是否已经落后到必须走快照”：
+	// leader 的 firstIndex 约为 SnapshotIndex - CompactRetainCount，
+	// follower 的 nextIndex 落在这个值之前时，leader 只能发快照。
+	CompactRetainCount = 1000
 )
 
 // truncateWALAfterSnapshot 删除完全被快照覆盖的 WAL 分段。
@@ -244,7 +247,7 @@ func (rn *RaftNode) Run(stopc <-chan struct{}, tickerInterval time.Duration) { /
 				// 打快照会用到“更旧的数据 + 更新的索引”，发给 follower 会丢日志。
 				snapshotIndex := rn.lastSnapshotIndex.Load()
 				if lastAppliedIndex > snapshotIndex &&
-					(membershipChanged || lastAppliedIndex-snapshotIndex >= snapshotThreshold) {
+					(membershipChanged || lastAppliedIndex-snapshotIndex >= rn.snapshotThreshold) {
 					if membershipChanged {
 						log.Printf(">>> 配置变更后立即刷新快照, applied index: %d", lastAppliedIndex)
 					} else {
@@ -280,8 +283,8 @@ func (rn *RaftNode) Run(stopc <-chan struct{}, tickerInterval time.Duration) { /
 
 								// e. 通知 MemoryStorage 清理旧的日志，防止内存泄漏
 								compactIndex := uint64(1) // 默认从 1 开始压缩，防止下溢
-								if lastAppliedIndex > compactRetainCount {
-									compactIndex = lastAppliedIndex - compactRetainCount
+								if lastAppliedIndex > CompactRetainCount {
+									compactIndex = lastAppliedIndex - CompactRetainCount
 								}
 
 								// 忽略已经压缩过的错误

@@ -30,15 +30,19 @@ import (
 //
 // Hash 覆盖：全局 revision、consistentIndex、每个 key 的最新值（包含墓碑）、
 // 租约（TTL + 过期时间）、租约绑定的 key 集合、成员表。
+// Applier 层的完整摘要还会叠加幂等表的 key 集合与 LRU 顺序。
 //
 // 其余字段是便于测试失败时定位问题的计数，不参与比较。
+// JSON tag 使用 mvcc_ 前缀：apply.StateDigest 会把本结构嵌入并额外提供
+// 组合摘要 Hash。如果这里也叫 "hash"，status.json 里会出现两个含义不同的
+// "Hash"/"hash" 字段，排障时容易误读。
 type StateDigest struct {
-	Hash            string // SHA-256，小写十六进制
-	Revision        uint64
-	ConsistentIndex uint64
-	Keys            int // 最新值仍存在的 key 数量（不含墓碑）
-	Leases          int
-	Members         int
+	Hash            string `json:"mvcc_hash"` // SHA-256，小写十六进制
+	Revision        uint64 `json:"revision"`
+	ConsistentIndex uint64 `json:"consistent_index"`
+	Keys            int    `json:"keys"` // 最新值仍存在的 key 数量（不含墓碑）
+	Leases          int    `json:"leases"`
+	Members         int    `json:"members"`
 }
 
 // StateDigest 计算当前状态机的逻辑状态摘要。
@@ -47,8 +51,8 @@ type StateDigest struct {
 // 租约绑定的 key 列表在哈希前显式排序，避免 JSON 数组顺序影响结果。
 //
 // 注意：幂等表（Applier.idempotent）不在本摘要内。它是服务端去重缓存，
-// 不属于 MVCC 状态机；完整版摘要（含幂等表 key 集合与 LRU 顺序）见
-// docs/todo.md 的 P1-6。
+// 不属于 MVCC 状态机；完整状态机摘要由 apply.StateDigest 在本摘要之上
+// 叠加幂等表的 key 集合与 LRU 顺序（见 internal/apply/digest.go）。
 func (m *MVCC) StateDigest() (StateDigest, error) {
 	var out StateDigest
 	h := sha256.New()

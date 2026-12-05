@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"mini-etcd/internal/mvcc"
+	"mini-etcd/internal/apply"
 	"mini-etcd/internal/raftnode"
 )
 
@@ -186,7 +186,7 @@ func (s *safetyChecker) assertMinorityReadRejected(n *testNode, key string, time
 //
 // 关键点：先 quiesce 再比较。quiesce 会写探针、等 appliedIndex 追平并
 // 连续稳定 digestStableWindow，避免把“follower 还没追到”误报成状态分歧。
-func (s *safetyChecker) assertConverged(ids []uint64) mvcc.StateDigest {
+func (s *safetyChecker) assertConverged(ids []uint64) apply.StateDigest {
 	s.t.Helper()
 
 	digest := s.c.quiesce(ids, applyBudget)

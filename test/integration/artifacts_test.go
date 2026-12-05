@@ -39,7 +39,7 @@ import (
 	"testing"
 	"time"
 
-	"mini-etcd/internal/mvcc"
+	"mini-etcd/internal/apply"
 	"mini-etcd/internal/raftnode"
 )
 
@@ -154,7 +154,7 @@ type nodeArtifact struct {
 	DataDir     string               `json:"data_dir"`
 	Status      *raftnode.NodeStatus `json:"status,omitempty"`
 	StatusError string               `json:"status_error,omitempty"`
-	Digest      *mvcc.StateDigest    `json:"digest,omitempty"`
+	Digest      *apply.StateDigest   `json:"digest,omitempty"`
 	DigestError string               `json:"digest_error,omitempty"`
 	Transport   *faultStats          `json:"transport,omitempty"`
 }

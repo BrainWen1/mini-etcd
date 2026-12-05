@@ -204,7 +204,7 @@ Docker Compose 已经提供了三节点拓扑，见 [docker-compose.yml](../dock
 | Raft 存储接口 | `raftnode.Storage` | I0 可包装 WAL | 保持 |
 | 完整 Server 构造 | `NewServer` 接受 `*storage.WAL`、`*transport.TCPTransport` | 无法在进程内用内存网络构造完整 Server | 用回环 TCP，或后续改成接口 |
 | 存储错误处理 | `log.Fatalf` | 进程内注入磁盘错误会杀掉测试 | 磁盘故障用子进程 |
-| 快照阈值 | `snapshotThreshold = 10000` 常量 | 很难在测试里快速触发快照 | 后续改成 `Config` 字段 |
+| 快照阈值 | `Config.SnapshotThreshold`，默认 `config.DefaultSnapshotThreshold = 10000` | 测试可以调小阈值，几百条写入触发快照 | 已配置化；日志压缩仍保留最近 `CompactRetainCount`（1000）条 |
 | Tick 间隔 | `Config.TickInterval` 可配置 | 测试可加速选举 | 直接用 |
 | TLS | 三个证书路径为空时明文 | 测试可关闭 mTLS | 直接用 |
 | 观测接口 | `GetLeaderID`、`Membership`、`GetConsistentIndex`、MVCC 读接口 | 能看状态，但看不到 term/commitIndex/日志摘要 | 增加测试专用状态接口 |
@@ -220,7 +220,7 @@ Docker Compose 已经提供了三节点拓扑，见 [docker-compose.yml](../dock
 **建议的后续小改造**（不是开始测试的前置条件）：
 
 1. 让 `NewServer` 接受 `raftnode.Transport` / `raftnode.Storage` 接口，解锁进程内完整 Server；
-2. 把 `snapshotThreshold` 放进 `Config`，测试可以设成几十条；
+2. ~~把 `snapshotThreshold` 放进 `Config`~~（已完成：`Config.SnapshotThreshold`）；
 3. 给 `WAL` 增加可注入的 `Sync` 函数，便于做进程内慢盘/fsync 失败；
 4. 增加测试专用的 `Status()`（term、state、commitIndex、appliedIndex、lastIndex）；
 5. 给 `MemoryNetwork` 增加可选的 `Filter(from, to, msg)` 钩子，省掉测试包装器。
@@ -671,7 +671,17 @@ type NodeStatus struct {
    - follower 状态机摘要与 leader 一致；
    - follower 的 WAL 分段被截断，但快照之后的日志仍存在。
 
-这个场景在默认常量下需要一万条以上的真实写入，比较慢。建议后续把 `snapshotThreshold` 变成 `Config` 字段；在那之前，可以用 T1 的脚本化 `Ready`（参考 [loop_truncate_test.go](../internal/raftnode/loop_truncate_test.go)）来精确覆盖快照路径。另外，配置变更（`membershipChanged`）会立即触发一次快照（[loop.go](../internal/raftnode/loop.go#L245)），所以动态成员测试比纯写入更容易走到快照路径。
+`Config.SnapshotThreshold` 已经配置化（默认仍是 10000）。进程内用例
+[TestSnapshotCatchUpAfterLogCompaction](../test/integration/snapshot_catchup_test.go)
+把阈值设为 200，停掉一个 follower 后向 leader 写 1300 条：写入量超过
+`CompactRetainCount`（1000），leader 压缩掉 follower 需要的日志，重启后只能通过
+快照追赶。断言 follower 的 `SnapshotIndex` 前进到 leader 的快照索引，而不是只检查
+“最终读得到数据”（普通日志复制也能做到）。
+
+如果只想精确覆盖快照/WAL 截断路径，仍可以用 T1 的脚本化 `Ready`
+（参考 [loop_truncate_test.go](../internal/raftnode/loop_truncate_test.go)）。另外，
+配置变更（`membershipChanged`）会立即触发一次快照
+（[loop.go](../internal/raftnode/loop.go#L245)），所以动态成员测试比纯写入更容易走到快照路径。
 
 ---
 
@@ -751,7 +761,8 @@ type NodeStatus struct {
 | `TickInterval` | 100ms | [config.go](../internal/config/config.go#L38) | 可调小加速选举 |
 | `ElectionTick` | 10 | [config.go](../internal/config/config.go#L39) | 默认选举超时 1s |
 | `HeartbeatTick` | 1 | [config.go](../internal/config/config.go#L40) | 默认心跳 100ms |
-| `snapshotThreshold` | 10000 | [loop.go](../internal/raftnode/loop.go#L14) | 触发快照所需日志数 |
+| `Config.SnapshotThreshold` | 10000（`config.DefaultSnapshotThreshold`） | [config.go](../internal/config/config.go) | 触发快照所需日志数；测试可覆盖 |
+| `CompactRetainCount` | 1000 | [loop.go](../internal/raftnode/loop.go#L14) | 压缩后保留的最近日志条数 |
 | `compactRetainCount` | 1000 | [loop.go](../internal/raftnode/loop.go#L16) | 压缩后保留的日志数 |
 | 租约扫描间隔 | 2s | [node.go](../internal/raftnode/node.go#L797) | 过期删除的粒度 |
 | `readIndexTimeout` | 5s | [node.go](../internal/raftnode/node.go#L108) | 读屏障总预算 |

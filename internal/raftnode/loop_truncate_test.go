@@ -121,6 +121,7 @@ func newLoopTestNode(t *testing.T, w *storage.WAL, applier Applier) (*RaftNode, 
 		storage:           w,
 		trans:             nopTransport{},
 		applier:           applier,
+		snapshotThreshold: config.DefaultSnapshotThreshold,
 		nodeID:            1,
 		readRequests:      make(chan *readIndexRequest, 8),
 		readBatches:       make(map[string]*readIndexBatch),
@@ -238,9 +239,10 @@ func prefilledWAL(t *testing.T, walDir, snapDir string, total uint64) *storage.W
 // TestRunTruncatesWALAfterLocalSnapshot 覆盖第二个触发点：
 // 本地应用日志达到 snapshotThreshold 后生成快照，并 Truncate(lastAppliedIndex)。
 func TestRunTruncatesWALAfterLocalSnapshot(t *testing.T) {
-	// 阈值触发条件写成对常量的表达式：1..snapshotAt 已应用，snapshotAt+1..total 尚未提交。
-	// 直接写死 30 会在 snapshotThreshold 调大后失效（30-0 < 10000，快照分支根本不触发）。
-	const snapshotAt = snapshotThreshold
+	// 阈值触发条件写成对默认阈值的表达式：1..snapshotAt 已应用，
+	// snapshotAt+1..total 尚未提交。直接写死 30 会在默认阈值调大后失效
+	// （30-0 < 10000，快照分支根本不触发）。
+	const snapshotAt = config.DefaultSnapshotThreshold
 	const total = snapshotAt + 10
 
 	walDir, snapDir := t.TempDir(), t.TempDir()
@@ -309,7 +311,7 @@ func TestRunTruncatesWALAfterLocalSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Entries: %v", err)
 	}
-	if len(got) != total-snapshotAt {
+	if uint64(len(got)) != total-snapshotAt {
 		t.Fatalf("重启后快照之后的日志条数 = %d，期望 %d", len(got), total-snapshotAt)
 	}
 }

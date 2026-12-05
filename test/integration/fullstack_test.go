@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"mini-etcd/internal/apply"
 	"mini-etcd/internal/mvcc"
 	"mini-etcd/internal/types"
 )
@@ -335,7 +336,7 @@ func waitFullStackEvent(t *testing.T, ch <-chan mvcc.Event, timeout time.Duratio
 
 // waitFullStackConsistentIndex 轮询状态机摘要，直到 consistentIndex 超过
 // 给定值。返回最终的摘要，供调用方继续断言 revision 等字段。
-func waitFullStackConsistentIndex(t *testing.T, n *t3Node, greaterThan uint64, timeout time.Duration) mvcc.StateDigest {
+func waitFullStackConsistentIndex(t *testing.T, n *t3Node, greaterThan uint64, timeout time.Duration) apply.StateDigest {
 	t.Helper()
 
 	deadline := time.Now().Add(timeout)
